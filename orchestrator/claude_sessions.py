@@ -16,8 +16,10 @@ neznáme riadky sa preskočia. Miesta, kde formát odhadujeme, sú označené GU
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -39,10 +41,45 @@ _NOISE_PREFIXES = (
     "<local-command-stderr>",
     "<bash-input>",
     "<bash-stdout>",
-    "<system-reminder>",
     "Caveat:",
     "[Request interrupted",
 )
+
+
+# Obaly, ktoré do zadania vkladajú nadstavby (vzdialené relácie, IDE, hooky). Celý blok
+# sa zahodí; zvyšné značky sa len odstránia a ich text ostane.
+_DROP_BLOCKS = (
+    "system-reminder", "system-note", "session-context", "project-memory", "user_memory",
+    "local-command-caveat", "ide_opened_file", "ide_selection", "ide_diagnostics",
+    "user-prompt-submit-hook", "env",
+)  # fmt: skip
+_DROP_RE = re.compile(
+    r"<(" + "|".join(map(re.escape, _DROP_BLOCKS)) + r")\b[^>]*>.*?</\1\b[^>]*>", re.S
+)
+# Správa človeka zabalená v udalosti, napr. <message trigger="true" ...>text</message>.
+_MESSAGE_RE = re.compile(r"<message\b([^>]*)>(.*?)</message>", re.S)
+_CLOSE_RE = re.compile(r"</([A-Za-z][\w:-]*)\s*>")
+
+
+def clean_prompt(text: str) -> str:
+    """Odstráni z textu zadania interné obaly a nechá to, čo napísal človek."""
+    if "<" not in text:
+        return text.strip()
+    original = text
+    msgs = _MESSAGE_RE.findall(text)
+    if msgs:
+        human = [m for m in msgs if 'trust="principal"' in m[0] or 'from="human"' in m[0]]
+        trig = [m for m in human or msgs if 'trigger="true"' in m[0]]
+        text = (trig or human or msgs)[-1][1]
+    text = _DROP_RE.sub(" ", text)
+    # len párové značky (s uzatváracou), aby ostalo napr. „zmeň <div> na span“
+    names = set(_CLOSE_RE.findall(text))
+    if names:
+        alt = "|".join(map(re.escape, names))
+        text = re.sub(r"</?(?:" + alt + r")(?:\s[^<>]*)?/?>", " ", text)
+    if text != original:  # obaly z udalostí majú text escapovaný ako HTML
+        text = html.unescape(text)
+    return text.strip()
 
 
 def enabled() -> bool:
@@ -94,7 +131,7 @@ def _prompt_text(message: dict) -> str | None:
     text = text.strip()
     if not text or text.startswith(_NOISE_PREFIXES):
         return None
-    return text
+    return clean_prompt(text) or None
 
 
 @dataclass

@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from . import cli_tools, stats
-from . import claude_sessions, cli_tools
+from . import claude_resume, claude_sessions, cli_tools
 from . import settings as cfgmod
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
 from .config import api_token, env_flag
@@ -36,6 +36,11 @@ log = logging.getLogger("orchestrator")
 
 class SecretIn(BaseModel):
     value: str = ""
+
+
+class ResumeIn(BaseModel):
+    prompt: str
+    permission_mode: str = "default"
 
 
 def _protect_sqlite_file(url: str) -> None:
@@ -98,10 +103,13 @@ def create_app(
         candidates[:] = cands
         await asyncio.to_thread(orch.reconfigure, pl, reg, cfg.max_parallel, cfg.max_attempts)
 
+    resumer = claude_resume.ResumeManager()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         orch.startup()
         yield
+        await resumer.shutdown()
 
     # /docs a /redoc načítavajú Swagger z CDN – predvolene vypnuté (ORCH_API_DOCS=1 zapne).
     docs = env_flag("ORCH_API_DOCS")
@@ -296,7 +304,50 @@ def create_app(
         if not claude_sessions.enabled():
             return {"available": False, "disabled": True, "sessions": [], "total": 0}
         limit = max(1, min(limit, 500))
-        return await asyncio.to_thread(session_index.list, limit)
+        data = await asyncio.to_thread(session_index.list, limit)
+        can = claude_resume.enabled()
+        data["resume_enabled"] = can
+        for s in data["sessions"]:
+            job = resumer.get(s["id"])
+            s["resume_status"] = job.status if job else None
+            busy = resumer.busy(s["id"])
+            if busy:
+                s["state"] = "active"
+            s["resumable"] = can and not busy and not s["process_running"] and s["state"] == "idle"
+        return data
+
+    def _resume_err(e: claude_resume.ResumeError) -> HTTPException:
+        return HTTPException(e.status, str(e))
+
+    @app.get("/api/claude-sessions/{sid}/history")
+    async def claude_session_history(sid: str, limit: int = 40) -> dict:
+        """Posledné správy relácie (zadania a texty odpovedí), čítané len na serveri."""
+        if not claude_sessions.enabled():
+            raise HTTPException(403, "Prehľad relácií je vypnutý")
+        try:
+            return await asyncio.to_thread(claude_resume.history, sid, max(1, min(limit, 200)))
+        except claude_resume.ResumeError as e:
+            raise _resume_err(e) from e
+
+    @app.post("/api/claude-sessions/{sid}/resume", status_code=202)
+    async def claude_session_resume(sid: str, body: ResumeIn) -> dict:
+        """Pokračuje v neaktívnej relácii cez `claude -p --resume` v jej priečinku."""
+        try:
+            return resumer.start(sid, body.prompt, body.permission_mode).as_dict()
+        except claude_resume.ResumeError as e:
+            raise _resume_err(e) from e
+
+    @app.get("/api/claude-sessions/{sid}/resume")
+    async def claude_session_resume_state(sid: str) -> dict:
+        job = resumer.get(sid)
+        return {"job": job.as_dict() if job else None}
+
+    @app.post("/api/claude-sessions/{sid}/resume/stop")
+    async def claude_session_resume_stop(sid: str) -> dict:
+        try:
+            return (await resumer.stop(sid)).as_dict()
+        except claude_resume.ResumeError as e:
+            raise _resume_err(e) from e
 
     @app.get("/api/nodes")
     async def list_nodes() -> list[NodeOut]:
