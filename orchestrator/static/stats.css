@@ -1,8 +1,7 @@
 /* Štatistiky a pásy kontextu. Farby: validovaná kategorická paleta (slot 1–4). */
 :root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s0: #8a8a8a; --free: #8883; --surface: #fff; }
-@media (prefers-color-scheme: dark) {
-  :root { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s0: #777; --free: #fff2; --surface: #191919; }
-}
+/* tmavý režim: data-theme nastavuje theme.js (systém / svetlý / tmavý) */
+:root[data-theme="dark"] { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s0: #777; --free: #fff2; --surface: #191919; }
 .s1 { --c: var(--s1); } .s2 { --c: var(--s2); } .s3 { --c: var(--s3); } .s4 { --c: var(--s4); } .s0 { --c: var(--s0); }
 
 /* pás kontextu pri tásku */

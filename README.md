@@ -36,10 +36,31 @@ ORCH_HOST=0.0.0.0
 ORCH_API_TOKEN=<python3 -c 'import secrets; print(secrets.token_urlsafe(32))'>
 ```
 
-Bez tokenu server na inej adrese ako localhost odmietne štart (výnimka len cez
-`ORCH_ALLOW_NO_AUTH=1`). Webová stránka si token vypýta raz a uloží ho v prehliadači;
-dá sa poslať aj odkazom `http://<server>:8000/#token=...` (časť za `#` neodchádza na server).
-API volania posielajú hlavičku `Authorization: Bearer <token>`.
+Bez prihlásenia ani tokenu server na inej adrese ako localhost odmietne štart (výnimka len cez
+`ORCH_ALLOW_NO_AUTH=1`). API volania a skripty posielajú hlavičku `Authorization: Bearer <token>`.
+
+### Prihlásenie do webu (meno a heslo)
+
+Na serveri, v priečinku repa, spusti:
+
+```bash
+.venv/bin/python -m orchestrator set-password
+launchctl kickstart -k gui/$(id -u)/local.orchestrator   # reštart služby
+```
+
+Príkaz vypýta meno a heslo (heslo sa nezobrazuje, aspoň 10 znakov) a do `.env` zapíše
+`ORCH_AUTH_USER`, `ORCH_AUTH_PASSWORD_HASH` (scrypt so soľou) a `ORCH_SESSION_SECRET`.
+Heslo samotné sa nikde neukladá a z hashu sa nedá získať späť; zabudnuté heslo
+jednoducho nastavíš znova tým istým príkazom (zmena odhlási všetky prehliadače).
+
+Web potom pustí len prihláseného používateľa (stránka `/login`, *Odhlásiť* v menu).
+Relácia je podpísané HttpOnly cookie platné 30 dní (`ORCH_SESSION_DAYS`); zápisy z cudzích
+stránok server odmieta (kontrola `Origin`), po 8 chybných pokusoch za 5 minút sa prihlásenie
+z danej adresy dočasne zablokuje. `ORCH_API_TOKEN` naďalej platí pre API, skripty a starší
+spôsob v prehliadači (`http://<server>:8000/#token=...`). Node agenti majú vlastné tokeny.
+
+Prepínač režimu zobrazenia (systém / svetlý / tmavý) je v hornej lište; voľba sa pamätá
+v prehliadači.
 
 ### Claude
 
@@ -274,6 +295,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 ## Štruktúra
 
 - `orchestrator/config.py` – načítanie `.env`, token, bezpečné predvolby
+- `orchestrator/auth.py` – prihlásenie menom a heslom (scrypt hash, podpísané cookie), príkaz `set-password`
 - `orchestrator/claude_cli.py` – izolované volanie prihláseného `claude` CLI
 - `orchestrator/models.py` – tabuľky Task, Stage, Subtask, Run, RunEvent, Node a ich stavy
 - `orchestrator/schemas.py` – výstup plánovača a odpovede API

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prihlásenie · Orchestrátor</title>
+<link rel="stylesheet" href="/static/settings.css">
+<link rel="stylesheet" href="/static/theme.css">
+<script src="/static/theme.js"></script>
+</head>
+<body>
+<main class="login-wrap">
+  <form class="panel login-card" id="login" autocomplete="on">
+    <p class="brand"><span class="logo" aria-hidden="true">◆</span>Orchestrátor</p>
+    <label>Meno <input name="user" id="user" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
+    <label>Heslo <input name="password" id="password" type="password" autocomplete="current-password" required></label>
+    <p class="err" id="err" role="alert"></p>
+    <button type="submit" class="primary" id="submit">Prihlásiť</button>
+    <div class="login-foot"><button class="icon-btn" type="button" data-theme-toggle>Systém</button></div>
+  </form>
+</main>
+<script>
+const form = document.getElementById("login"), err = document.getElementById("err"), btn = document.getElementById("submit");
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  err.textContent = "";
+  btn.disabled = true;
+  try {
+    const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user: form.user.value, password: form.password.value }) });
+    if (r.ok) { location.replace("/" + location.hash); return; }
+    const b = await r.json().catch(() => ({}));
+    err.textContent = b.detail || `Prihlásenie zlyhalo (${r.status})`;
+    form.password.select();
+  } catch {
+    err.textContent = "Server nie je dostupný.";
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

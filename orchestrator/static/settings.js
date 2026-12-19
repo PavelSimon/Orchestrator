@@ -258,12 +258,13 @@ const Settings = (() => {
       <dl class="kv">
         <dt>Server</dt><dd>${esc(s.hostname)}</dd>
         <dt>Počúva na</dt><dd>${esc(s.host)}:${s.port}</dd>
-        <dt>Prístupový token</dt><dd>${s.token ? "zapnutý" : "vypnutý (len localhost)"}</dd>
+        <dt>Prihlásenie</dt><dd>${s.login_user ? `zapnuté (${esc(s.login_user)}); heslo zmeníš na serveri: <code>python -m orchestrator set-password</code>` : "vypnuté – zapneš ho na serveri: <code>python -m orchestrator set-password</code>"}</dd>
+        <dt>Prístupový token</dt><dd>${s.token ? "zapnutý (pre API a skripty)" : "vypnutý"}</dd>
         <dt>Konfigurácia</dt><dd><code>${esc(s.env_file)}</code>${s.env_file_exists ? "" : " (neexistuje)"}</dd>
         <dt>Databáza</dt><dd><code>${esc(s.db)}</code></dd>
         <dt>Swagger /docs</dt><dd>${s.api_docs ? "zapnutý" : "vypnutý"}</dd>
       </dl>
-      ${s.token ? `<button class="ghost" data-action="forget-token">Zabudnúť token v tomto prehliadači</button>` : ""}
+      ${s.token && localStorage.getItem(TOKEN_KEY) ? `<button class="ghost" data-action="forget-token">Zabudnúť token v tomto prehliadači</button>` : ""}
     </section>`;
   }
 
