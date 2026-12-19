@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 
 from . import __version__
 from .agents import AgentRegistry, local_hostname
-from .models import Node, now
+from .config import is_loopback
+from .models import Node, Run, now
 from .schemas import NodeHeartbeat
 
 
@@ -44,6 +45,14 @@ def register_known_nodes(s: Session, agents: AgentRegistry) -> dict[str, str]:
             ),
         ).id
     }
+    # Staršie verzie evidovali Ollamu na localhost ako samostatný uzol "localhost".
+    # Je to ten istý stroj ako server: pokusy presunieme na server a uzol zmažeme.
+    for stale in s.scalars(select(Node).where(Node.hostname != server)).all():
+        if is_loopback(stale.hostname) and not stale.token_hash:
+            for run in s.scalars(select(Run).where(Run.node_id == stale.id)):
+                run.node_id = ids[server]
+            s.delete(stale)
+    s.flush()
     for host, rt in runtimes.items():
         if host not in ids:
             # GUESS: OS vzdialeného uzla nepoznáme, kým naň nepríde Node agent s heartbeatom.
