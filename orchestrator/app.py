@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from . import cli_tools, stats
-from . import claude_resume, claude_sessions, cli_tools, node_hub, session_tasks
+from . import claude_resume, claude_sessions, cli_tools, conversations, node_hub, session_tasks
 from . import settings as cfgmod
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings, local_hostname
 from .config import api_token, env_flag
@@ -47,6 +47,22 @@ class NodeRunIn(ResumeIn):
     cwd: str
 
 
+class ConversationIn(BaseModel):
+    title: str | None = None
+    model: str | None = None
+    message: str | None = None  # prvá správa (voliteľná)
+
+
+class ConversationPatch(BaseModel):
+    title: str | None = None
+    model: str | None = None
+    archived: bool | None = None
+
+
+class MessageIn(BaseModel):
+    text: str
+
+
 def _protect_sqlite_file(url: str) -> None:
     """Databáza obsahuje aj API kľúče zadané z webu – len pre vlastníka (0600)."""
     if url.startswith("sqlite:///") and ":memory:" not in url:
@@ -65,6 +81,7 @@ def create_app(
     db_url: str | None = None,
     retry_delay: float = 2.0,
     token: str | None = None,
+    conv_router=None,  # noqa: ANN001 – (Settings, executors) -> Router; pre testy
 ) -> FastAPI:
     # Ak sú planner/agents odovzdané (testy), nastavenia ich neprepisujú.
     fixed_planner, fixed_agents = planner, agents
@@ -118,6 +135,22 @@ def create_app(
         for job in jobs:
             recorder.record(job, node_id)
 
+    # Trvalé konverzácie: Claude orchestrátor (claude CLI s reláciou) alebo bez AI.
+    def current_settings() -> cfgmod.Settings:
+        with sessions() as s:
+            return cfgmod.effective(s)[0]
+
+    def make_router(cfg: cfgmod.Settings, executors: list) -> conversations.Router:
+        if conv_router is not None:
+            return conv_router(cfg, executors)
+        if cfg.claude_backend == "cli":
+            return conversations.CLIRouter(timeout=cfg.claude_timeout)
+        # GUESS: Claude API ako orchestrátor konverzácií zatiaľ nie je (história by sa
+        # musela posielať celá); bez CLI ide všetko na prvý lokálny model.
+        return conversations.StaticRouter(executors)
+
+    convs = conversations.ConversationManager(sessions, orch, current_settings, make_router)
+
     resumer = claude_resume.ResumeManager(on_change=record_server_job)
     hub = node_hub.NodeHub(on_jobs=record_node_jobs)
 
@@ -132,7 +165,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         orch.startup()
+        convs.startup()
         yield
+        await convs.shutdown()
         await resumer.shutdown()
 
     # /docs a /redoc načítavajú Swagger z CDN – predvolene vypnuté (ORCH_API_DOCS=1 zapne).
@@ -146,6 +181,7 @@ def create_app(
         openapi_url="/openapi.json" if docs else None,
     )
     app.state.orch = orch
+    app.state.conversations = convs
     app.state.nodes = hub
 
     @app.middleware("http")
@@ -539,6 +575,62 @@ def create_app(
     @app.post("/api/nodes/{node_id}/runs/{key}/stop")
     async def node_run_stop(node_id: str, key: str) -> dict:
         return await _node_call(node_id, "stop", {"key": key})
+
+    # --- Konverzácie ---------------------------------------------------------
+
+    def _conv_err(e: conversations.ConversationError) -> HTTPException:
+        return HTTPException(e.status, str(e))
+
+    @app.get("/api/conversations")
+    async def conversation_list(archived: bool = False) -> list[dict]:
+        return await asyncio.to_thread(convs.list, archived)
+
+    @app.post("/api/conversations", status_code=201)
+    async def conversation_create(body: ConversationIn) -> dict:
+        cid = convs.create(body.title, body.model)
+        if body.message and body.message.strip():
+            try:
+                convs.send(cid, body.message)
+            except conversations.ConversationError as e:
+                raise _conv_err(e) from e
+        return convs.get(cid)
+
+    @app.get("/api/conversations/{cid}")
+    async def conversation_get(cid: str, after: int = 0) -> dict:
+        try:
+            return convs.get(cid, max(0, after))
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
+
+    @app.patch("/api/conversations/{cid}")
+    async def conversation_patch(cid: str, body: ConversationPatch) -> dict:
+        try:
+            return convs.update(cid, body.title, body.model, body.archived)
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
+
+    @app.delete("/api/conversations/{cid}", status_code=204)
+    async def conversation_delete(cid: str) -> Response:
+        try:
+            convs.delete(cid)
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
+        return Response(status_code=204)
+
+    @app.post("/api/conversations/{cid}/messages", status_code=202)
+    async def conversation_send(cid: str, body: MessageIn) -> dict:
+        try:
+            return convs.send(cid, body.text)
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
+
+    @app.post("/api/conversations/{cid}/stop")
+    async def conversation_stop(cid: str) -> dict:
+        try:
+            await convs.stop(cid)
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
+        return convs.get(cid)
 
     @app.post("/api/tasks", status_code=201)
     async def create_task(body: TaskCreate) -> TaskOut:

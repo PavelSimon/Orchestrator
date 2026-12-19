@@ -13,7 +13,7 @@ import logging
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from .agents import AgentError, AgentRegistry
+from .agents import AgentError, AgentRegistry, local_hostname
 from .models import (
     Run,
     RunEvent,
@@ -142,6 +142,85 @@ class Orchestrator:
             finally:
                 task.finished_at = now()
                 s.commit()
+
+    # --- záznam ťahu konverzácie (conversations.py) ------------------------
+    #
+    # Každý ťah konverzácie je úloha v Úlohách: rozhodnutie orchestrátora je
+    # "plánovanie" (planner_usage), delegované tásky bežia ako bežná etapa (Runy
+    # s retry a spotrebou pre Štatistiky) a zhrnutie výsledkov je ďalšia etapa.
+
+    def create_record_task(self, title: str, prompt: str, source: dict, planner: str, usage: dict | None) -> str:
+        with self.sessions() as s:
+            task = Task(
+                title=title[:255], prompt=prompt, planner=planner, planner_usage=usage, source=source,
+                status=TaskStatus.RUNNING,
+            )  # fmt: skip
+            s.add(task)
+            s.commit()
+            return task.id
+
+    async def run_delegations(self, task_id: str, items: list, title: str, goal: str | None = None) -> list[dict]:
+        """Spustí tásky (PlannedSubtask) paralelne ako novú etapu úlohy. Vráti ich výsledky."""
+        names = set(self.agents.names())
+        with self.sessions() as s:
+            task = s.get(Task, task_id)
+            stage = Stage(seq=len(task.stages) + 1, title=title, goal=goal)
+            for j, it in enumerate(items, 1):
+                agent = it.agent if it.agent in names else self.agents.default().name
+                stage.subtasks.append(
+                    Subtask(
+                        seq=j, title=it.title[:255], instructions=it.instructions, assigned_agent=agent,
+                        required_capabilities=list(getattr(it, "required_capabilities", []) or []),
+                        max_attempts=self.max_attempts,
+                    )
+                )  # fmt: skip
+            task.stages.append(stage)
+            s.commit()
+            await self._run_stage(s, task, stage, "")
+            return [
+                {
+                    "subtask_id": st.id, "title": st.title, "agent": st.assigned_agent, "status": getattr(st.status, "value", st.status),
+                    "result": st.result, "attempts": st.attempt_count,
+                    "error": (st.runs[-1].error or {}).get("message") if st.runs and st.runs[-1].error else None,
+                }
+                for st in stage.subtasks
+            ]  # fmt: skip
+
+    def add_record_step(
+        self, task_id: str, title: str, agent: str, model: str | None, instructions: str,
+        output: str | None, usage: dict | None, error: str | None = None,
+    ) -> None:  # fmt: skip
+        """Zapíše hotový krok (napr. zhrnutie orchestrátorom) ako etapu s jedným pokusom."""
+        ok = error is None
+        with self.sessions() as s:
+            task = s.get(Task, task_id)
+            stage = Stage(seq=len(task.stages) + 1, title=title, status=StageStatus.COMPLETED if ok else StageStatus.FAILED)
+            sub = Subtask(
+                seq=1, title=title, instructions=instructions, assigned_agent=agent, max_attempts=1, attempt_count=1,
+                status=SubtaskStatus.SUCCEEDED if ok else SubtaskStatus.FAILED, result=output,
+            )  # fmt: skip
+            sub.runs.append(
+                Run(
+                    attempt=1, agent=agent, model=model, node_id=self.node_ids.get(local_hostname()),
+                    status=RunStatus.SUCCEEDED if ok else RunStatus.FAILED, output_text=output, usage=usage,
+                    error=None if ok else {"kind": "provider_error", "message": error, "retryable": False},
+                    started_at=now(), finished_at=now(),
+                )
+            )  # fmt: skip
+            stage.subtasks.append(sub)
+            task.stages.append(stage)
+            s.commit()
+
+    def finish_record_task(self, task_id: str, ok: bool, summary: str | None = None, error: str | None = None) -> None:
+        with self.sessions() as s:
+            task = s.get(Task, task_id)
+            if task is None:
+                return
+            task.status = TaskStatus.COMPLETED if ok else TaskStatus.FAILED
+            task.result_summary = summary or task.result_summary
+            task.error = error
+            task.finished_at = now()
+            s.commit()
 
     def _apply_plan(self, task: Task, plan: Plan) -> None:
         names = set(self.agents.names())

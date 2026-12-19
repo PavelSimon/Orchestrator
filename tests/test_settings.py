@@ -77,7 +77,8 @@ def test_web_overrides_env_and_reloads_agents(client, fake_cli):
     assert d["planner"] == "ClaudeCLIPlanner"
     claude = next(a for a in d["agents"] if a["name"] == "claude")
     assert claude["model"] == "claude-haiku-5-5" and claude["kind"] == "claude-cli"
-    assert client.get("/api/info").json()["agents"] == ["claude"]
+    # hlavný model + slabšie modely Claude (claude_extra_models) bez duplicity hlavného
+    assert client.get("/api/info").json()["agents"] == ["claude", "claude:sonnet-5-5"]
 
     # vrátenie na .env / predvolené
     d = client.delete("/api/settings/claude_backend").json()

@@ -95,6 +95,34 @@ pri každej je vidno, odkiaľ pochádza, a dá sa vrátiť na hodnotu z `.env`. 
 v tabuľke `secrets`, API ich nikdy nevracia (len „nastavený / nenastavený“) a súbor
 databázy má práva `0600`. Databázu preto drž mimo repa (`ORCH_DB_URL`), git ju ignoruje.
 
+### Konverzácie (trvalý rozhovor s orchestrátorom)
+
+`#/konverzacie` je dlhodobý rozhovor ako v Claude Code alebo Claude Desktop: neuzavrie sa po jednej
+odpovedi, pamätá si celý priebeh a pokračuje aj po reštarte servera. Pamäť drží **relácia `claude` CLI**
+orchestrátora (prvá správa `--session-id`, ďalšie `--resume`) v stálom priečinku konverzácie
+(`ORCH_CONVERSATIONS_DIR`, predvolene `~/.local/share/orchestrator/conversations/<id>`). Tú istú reláciu
+otvoríš aj v termináli na serveri (príkaz je v hlavičke konverzácie).
+
+Claude tu robí **orchestrátora**. Pri každej správe vráti štruktúrované rozhodnutie:
+
+- **odpovie sám** – krátke veci, kontext konverzácie, rozhodovanie, náročné uvažovanie, alebo
+- **deleguje** 1 až N samostatných táskov lacnejším vykonávateľom: lokálne modely (Ollama),
+  slabší Claude (`claude:sonnet-5-5`, `claude:haiku-5-5`), Codex CLI. Tásky bežia paralelne cez engine
+  (pokusy, retry), výsledky dostane späť orchestrátor, skontroluje ich a napíše odpoveď.
+
+Pri každej správe je vidno, kto ju vybavil a prečo (dôvod od orchestrátora, zoznam táskov, tokeny,
+odkaz do Úloh). Každý ťah je úloha v Úlohách, takže spotreba orchestrátora aj vykonávateľov je v Štatistikách.
+
+V **Nastaveniach › Konverzácie a smerovanie** sa mení model orchestrátora, slabšie modely Claude,
+Codex, pravidlá smerovania (text, ktorý orchestrátor dostane pri každej správe, takže zmena platí hneď
+aj v starších konverzáciách), počet táskov na ťah, zhrnutie výsledkov a ktorým vykonávateľom smie
+orchestrátor zadávať prácu. Bez Claude cez CLI konverzácie fungujú v núdzovom režime: všetko ide na
+prvý lokálny model s posledným pár správami ako kontextom.
+
+Obmedzenia (zatiaľ): orchestrátor aj vykonávatelia v konverzácii len píšu text, nepracujú so súbormi
+(na to sú Relácie); orchestrátor beží na serveri, nie na uzle s Node agentom; Claude API (kľúč) ako
+orchestrátor konverzácií nie je.
+
 ### Štatistiky
 
 `#/statistiky` ukazuje spotrebu za deň, 7 dní, 30 dní alebo celé obdobie. Sú tam súčty tokenov
@@ -227,6 +255,11 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `GET` / `POST` | `/api/nodes/{id}/runs` | nové relácie na uzle / `{"cwd", "prompt", "permission_mode"}` spustí novú |
 | `POST` | `/api/agent/heartbeat`, `/api/agent/jobs`, `GET /api/agent/commands` | len pre Node agenta (token uzla) |
 | `GET` | `/node/install.sh`, `/node/agent.tar.gz` | inštalátor a moduly agenta (verejný kód, bez tajomstiev) |
+| `GET` / `POST` | `/api/conversations` | zoznam konverzácií (`?archived=true`) / `{"title", "model", "message"}` nová |
+| `GET` | `/api/conversations/{id}?after=0` | konverzácia a jej správy od poradia `after` |
+| `PATCH` / `DELETE` | `/api/conversations/{id}` | `{"title", "model", "archived"}` / zmazanie |
+| `POST` | `/api/conversations/{id}/messages` | `{"text"}` nová správa, orchestrátor odpovie na pozadí |
+| `POST` | `/api/conversations/{id}/stop` | zastaví rozpracovaný ťah |
 | `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/relacie` = Relácie, `#/nastavenia` = Nastavenia |
 
 ## Štruktúra
@@ -243,6 +276,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/stats.py` – agregácia spotreby pre `/api/stats`
 - `orchestrator/claude_sessions.py` – prehľad relácií Claude Code, `claude_resume.py` – história a pokračovanie
 - `orchestrator/claude_sessions.py` – prehľad lokálnych relácií Claude Code (`~/.claude/projects`)
+- `orchestrator/conversations.py` – trvalé konverzácie, orchestrátor (`CLIRouter`) a smerovanie na vykonávateľov
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/node_hub.py` – spojenie s Node agentmi (tokeny, príkazy, stav v pamäti)
 - `orchestrator/node_agent.py` – Node agent (len štandardná knižnica), `node_install.sh` – jeho inštalátor
@@ -268,7 +302,10 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
   endpoint `/api/nodes/heartbeat` je preň pripravený.
 - Claude cez **API** (kľúč alebo `ant auth login`). Použitie predplatného Claude
   (Pro/Max) a Codex/Gemini by išlo cez ich CLI nástroje ako ďalší typ agenta – zatiaľ nie je.
-- **Codex, Groq, Gemini** zatiaľ chýbajú; pridajú sa ako ďalšie triedy `Agent`.
+- **Codex** je agent cez `codex exec --json` (sandbox len na čítanie, `--ephemeral`); tvar jeho JSONL
+  udalostí je podľa dokumentácie, na mac.local zatiaľ neoverený. **Groq, Gemini** zatiaľ chýbajú.
+- Konverzácie: štruktúrovaný výstup (`--json-schema`) spolu s `--resume` a predvolené pravidlá smerovania
+  sú odhad, overí sa až na skutočnom CLI.
 - Žiadna autentifikácia – predpokladá sa dôveryhodná LAN (párovanie a HTTPS sú v ADR etapa 2).
 - Štruktúra repa (`server/`, `web/`, `desktop/` podľa ADR) sa zavedie, keď príde TypeScript frontend.
 - Desktop aplikácia a klienti (win11/mac/linux/android) zatiaľ nie sú; webová stránka

@@ -199,6 +199,44 @@ const Settings = (() => {
     </section>`;
   }
 
+  function sectionRouting() {
+    const v = data.values;
+    const extra = new Set(v.claude_extra_models);
+    const models = [...new Set([...MODELS, ...v.claude_extra_models])].filter(m => m !== v.claude_model);
+    const codex = cli.find(t => t.name === "codex");
+    const codexState = !codex ? "" : codex.state === "missing" ? "Codex CLI nie je na serveri nainštalované."
+      : codex.logged_in === false ? "Codex CLI nie je prihlásené (sekcia Prihlásenie predplatného)." : "";
+    const excluded = new Set(v.routing_excluded_agents);
+    const execs = data.agents.filter(a => a.enabled && a.kind !== "mock" || excluded.has(a.name));
+    return `<section class="panel" id="s-routing">
+      <h2>Konverzácie a smerovanie</h2>
+      <p class="muted">V konverzáciách robí Claude orchestrátora: pri každej správe rozhodne, či odpovie sám, alebo prácu zadá
+        lacnejšiemu vykonávateľovi. Pravidlá nižšie dostane pri každej správe, zmena platí hneď, aj v starších konverzáciách.
+        ${v.claude_backend !== "cli" ? `<br><b>Claude nie je nastavený na predplatné (CLI)</b> – bez neho konverzácie všetko posielajú na prvý lokálny model a nepamätajú si viac než pár posledných správ.` : ""}</p>
+      <label>Model orchestrátora ${src("conv_model")}
+        <input name="conv_model" list="claude-models" value="${esc(v.conv_model)}" placeholder="prázdne = ${esc(v.claude_model)} (sekcia Claude)"></label>
+      <div><b>Slabšie modely Claude ako vykonávatelia</b> ${src("claude_extra_models")}
+        <div class="muted small">Pobežia tým istým spôsobom ako hlavný Claude (predplatné alebo API), ako agenti <code>claude:…</code>.</div>
+        ${models.map(m => `<label class="chk"><input type="checkbox" data-extra-model="${esc(m)}" ${extra.has(m) ? "checked" : ""}> ${esc(m)}</label>`).join("")}</div>
+      <div><label class="chk"><input type="checkbox" name="codex_enabled" ${v.codex_enabled ? "checked" : ""}> Codex CLI ako vykonávateľ ${src("codex_enabled")}</label>
+        ${codexState ? `<div class="note warn small">${esc(codexState)}</div>` : ""}
+        <label>Model Codexu ${src("codex_model")}<input name="codex_model" value="${esc(v.codex_model)}" placeholder="prázdne = predvolený v Codex CLI"></label></div>
+      <label class="chk"><input type="checkbox" name="routing_delegate" ${v.routing_delegate ? "checked" : ""}> Povoliť delegovanie ${src("routing_delegate")}</label>
+      <label class="chk"><input type="checkbox" name="routing_summarize" ${v.routing_summarize ? "checked" : ""}> Orchestrátor skontroluje a zhrnie výsledky ${src("routing_summarize")}</label>
+      <div class="muted small">Bez zhrnutia uvidíš výstup vykonávateľa priamo (lacnejšie), orchestrátor ho dostane pri ďalšej správe.</div>
+      <label>Najviac táskov v jednom ťahu ${src("routing_max_tasks")}
+        <input name="routing_max_tasks" type="number" min="1" max="8" value="${v.routing_max_tasks}"></label>
+      <label>Pravidlá smerovania ${src("routing_rules")}
+        <textarea name="routing_rules" rows="9" class="rules">${esc(v.routing_rules)}</textarea></label>
+      <div><b>Vykonávatelia v konverzáciách</b> ${src("routing_excluded_agents")}
+        <div class="muted small">Odškrtnutým orchestrátor v konverzáciách nič nezadá (plánovač Úloh ich používa ďalej). Model, na ktorom beží orchestrátor, sa nedeleguje.</div>
+        ${execs.map(a => `<label class="chk"><input type="checkbox" data-route-agent="${esc(a.name)}" ${excluded.has(a.name) ? "" : "checked"}>
+          ${esc(a.name)}</label>`).join("") || `<span class="muted">Zatiaľ žiadni.</span>`}</div>
+      <div class="row gap"><button data-action="save-routing">Uložiť</button></div>
+      ${noteHtml("s-routing")}
+    </section>`;
+  }
+
   function sectionRun() {
     const v = data.values;
     return `<section class="panel" id="s-run">
@@ -288,7 +326,7 @@ const Settings = (() => {
     const y = window.scrollY;
     root.innerHTML = `<div class="settings">
       ${data.fixed ? `<div class="note warn">Server beží s pevne zadanými agentmi (test), zmeny agentov sa neprejavia.</div>` : ""}
-      ${sectionCli()}${sectionClaude()}${sectionOllama()}${sectionAgents()}${sectionNodes()}${sectionProviders()}${sectionRun()}${sectionServer()}
+      ${sectionCli()}${sectionClaude()}${sectionOllama()}${sectionAgents()}${sectionRouting()}${sectionNodes()}${sectionProviders()}${sectionRun()}${sectionServer()}
     </div>`;
     window.scrollTo(0, y);
   }
@@ -374,6 +412,13 @@ const Settings = (() => {
     if (act === "host-remove") { hosts.splice(Number(b.dataset.i), 1); return render(); }
     if (act === "host-undo") { hosts = structuredClone(data.values.ollama_hosts); return render(); }
     if (act === "host-probe") return probe(Number(b.dataset.i));
+    if (act === "save-routing") {
+      const extraModels = [...root.querySelectorAll("[data-extra-model]")].filter(x => x.checked).map(x => x.dataset.extraModel);
+      const excludedAgents = [...root.querySelectorAll("[data-route-agent]")].filter(x => !x.checked).map(x => x.dataset.routeAgent);
+      const keys = ["conv_model", "codex_enabled", "codex_model", "routing_delegate", "routing_summarize", "routing_max_tasks", "routing_rules"];
+      return save("s-routing", { ...Object.fromEntries(keys.map(k => [k, fieldValue(k)])),
+        claude_extra_models: extraModels, routing_excluded_agents: excludedAgents });
+    }
     if (act === "save-ollama") return save("s-ollama", { ollama_hosts: hosts, ollama_allow_cloud: fieldValue("ollama_allow_cloud") });
     if (act === "node-enroll") {
       const input = root.querySelector("#new-node");
