@@ -1,8 +1,9 @@
 """Agenti, ktorým orchestrátor prideľuje tásky.
 
-V MVP sú tri druhy:
-- ClaudeAgent  – volá Claude API (vyžaduje ANTHROPIC_API_KEY alebo `ant auth login`)
-- OllamaAgent  – lokálny model v LAN cez Ollama HTTP API
+V MVP sú štyri druhy:
+- ClaudeAgent     – volá Claude API (vyžaduje ANTHROPIC_API_KEY alebo `ant auth login`)
+- ClaudeCLIAgent  – volá prihlásené `claude` CLI (predplatné), viď claude_cli.py
+- OllamaAgent     – lokálny model v LAN cez Ollama HTTP API
 - MockAgent    – offline agent na testovanie bez kľúčov
 
 Codex, Groq a Gemini zatiaľ nie sú implementované (TODO).
@@ -11,6 +12,7 @@ Codex, Groq a Gemini zatiaľ nie sú implementované (TODO).
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import socket
 from abc import ABC, abstractmethod
@@ -19,7 +21,11 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .claude_cli import ClaudeCLIError, run_claude_cli, usage_of
+from .config import env_flag
 from .models import Subtask
+
+log = logging.getLogger(__name__)
 
 CLAUDE_MODEL = os.getenv("ORCH_CLAUDE_MODEL", "claude-opus-5-5")
 
@@ -128,6 +134,27 @@ class ClaudeAgent(Agent):
         return AgentOutput(text, usage)
 
 
+class ClaudeCLIAgent(Agent):
+    """Claude cez prihlásené `claude` CLI – využíva predplatné, nie API kľúč."""
+
+    kind = "claude-cli"
+
+    def __init__(self, name: str = "claude", model: str = CLAUDE_MODEL):
+        self.name = name
+        self.model = model
+        self.description = f"Claude ({model}, cez claude CLI) – všeobecné uvažovanie, kód, texty"
+        self.capabilities = ["code", "long_context", "reasoning"]
+
+    async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
+        try:
+            data = await run_claude_cli(
+                build_prompt(subtask, task_prompt, context), system=AGENT_SYSTEM, model=self.model
+            )
+        except ClaudeCLIError as e:
+            raise AgentError(e.kind, str(e), e.retryable) from e
+        return AgentOutput(str(data.get("result") or "").strip(), usage_of(data))
+
+
 class OllamaAgent(Agent):
     """Lokálny model v LAN cez Ollama (/api/chat)."""
 
@@ -216,26 +243,79 @@ class AgentRegistry:
         return out
 
 
+def claude_backend() -> str | None:
+    """Ako sa volá Claude: "cli" (predplatné), "api" (kľúč) alebo None (vypnuté).
+
+    ORCH_CLAUDE_BACKEND = cli | api | off. Bez nastavenia: "api", ak je v prostredí
+    ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN alebo ORCH_USE_CLAUDE=1, inak vypnuté.
+    """
+    b = (os.getenv("ORCH_CLAUDE_BACKEND") or "").strip().lower()
+    if b in {"cli", "api"}:
+        return b
+    if b in {"off", "none", "0"}:
+        return None
+    if os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or env_flag("ORCH_USE_CLAUDE"):
+        return "api"
+    return None
+
+
 def has_claude_credentials() -> bool:
-    # GUESS: stačí kľúč v prostredí; profil z `ant auth login` tu nedetegujeme,
-    # preto sa dá Claude vynútiť cez ORCH_USE_CLAUDE=1.
-    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")) or (
-        os.getenv("ORCH_USE_CLAUDE") == "1"
-    )
+    return claude_backend() is not None
+
+
+def _is_cloud_model(name: str, meta: dict | None = None) -> bool:
+    # Modely ":cloud" bežia na ollama.com – zadanie by opustilo LAN.
+    return name.split(":")[-1].endswith("cloud") or bool((meta or {}).get("remote_host"))
+
+
+def _is_embedding_model(name: str, meta: dict) -> bool:
+    fam = ((meta.get("details") or {}).get("family") or "").lower()
+    return "embed" in name.lower() or "bert" in fam
+
+
+def discover_ollama_models(url: str) -> list[str]:
+    """Lokálne chatovacie modely na Ollama serveri (bez cloud a embedding modelov)."""
+    try:
+        r = httpx.get(f"{url.rstrip('/')}/api/tags", timeout=5)
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        log.warning("Ollama %s nedostupná: %s", url, e)
+        return []
+    out = []
+    for m in r.json().get("models", []):
+        name = m.get("name", "")
+        if name and not _is_cloud_model(name, m) and not _is_embedding_model(name, m):
+            out.append(name)
+    return out
+
+
+def ollama_models_from_env(url: str) -> list[str]:
+    raw = os.getenv("ORCH_OLLAMA_MODELS", "").strip()
+    models = discover_ollama_models(url) if raw.lower() == "auto" else [x.strip() for x in raw.split(",") if x.strip()]
+    if not env_flag("ORCH_OLLAMA_ALLOW_CLOUD"):
+        dropped = [m for m in models if _is_cloud_model(m)]
+        if dropped:
+            log.warning("Vynechávam cloud modely %s (povoliť: ORCH_OLLAMA_ALLOW_CLOUD=1)", dropped)
+        models = [m for m in models if not _is_cloud_model(m)]
+    return models
 
 
 def registry_from_env() -> AgentRegistry:
     """Zostaví agentov podľa premenných prostredia.
 
-    ORCH_OLLAMA_URL    napr. http://mac.local:11434
-    ORCH_OLLAMA_MODELS čiarkou oddelený zoznam, napr. llama3.2,qwen2.5-coder
+    ORCH_CLAUDE_BACKEND cli | api | off (viď claude_backend)
+    ORCH_OLLAMA_URL     napr. http://localhost:11434
+    ORCH_OLLAMA_MODELS  čiarkou oddelený zoznam (napr. llama3.2,qwen2.5-coder) alebo "auto"
     """
     reg = AgentRegistry()
-    if has_claude_credentials():
+    backend = claude_backend()
+    if backend == "cli":
+        reg.add(ClaudeCLIAgent())
+    elif backend == "api":
         reg.add(ClaudeAgent())
     url = os.getenv("ORCH_OLLAMA_URL")
     if url:
-        for m in filter(None, (x.strip() for x in os.getenv("ORCH_OLLAMA_MODELS", "").split(","))):
+        for m in ollama_models_from_env(url):
             reg.add(OllamaAgent(name=f"ollama:{m}", model=m, base_url=url))
     if not reg.names():
         reg.add(MockAgent("mock-a"))

@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 
-from .agents import AgentRegistry, has_claude_credentials, registry_from_env
+from .agents import AgentRegistry, claude_backend, registry_from_env
+from .config import api_token, env_flag
 from .db import init_db, make_engine
 from .engine import Orchestrator
 from .models import Node, RunEvent, Task
 from .nodes import upsert_node
-from .planner import ClaudePlanner, Planner, StaticPlanner
+from .planner import ClaudeCLIPlanner, ClaudePlanner, Planner, StaticPlanner
 from .schemas import NodeHeartbeat, NodeOut, TaskCreate, TaskOut
 
 STATIC = Path(__file__).parent / "static"
@@ -26,10 +28,13 @@ def create_app(
     agents: AgentRegistry | None = None,
     db_url: str | None = None,
     retry_delay: float = 2.0,
+    token: str | None = None,
 ) -> FastAPI:
     agents = agents or registry_from_env()
     if planner is None:
-        planner = ClaudePlanner() if has_claude_credentials() else StaticPlanner()
+        backend = claude_backend()
+        planner = {"cli": ClaudeCLIPlanner, "api": ClaudePlanner}.get(backend or "", StaticPlanner)()
+    token = token if token is not None else api_token()
     sessions = init_db(make_engine(db_url))
     orch = Orchestrator(planner, agents, sessions, retry_delay=retry_delay)
 
@@ -38,8 +43,27 @@ def create_app(
         orch.startup()
         yield
 
-    app = FastAPI(title="Orchestrator", version="0.2.0", lifespan=lifespan)
+    # /docs a /redoc načítavajú Swagger z CDN – predvolene vypnuté (ORCH_API_DOCS=1 zapne).
+    docs = env_flag("ORCH_API_DOCS")
+    app = FastAPI(
+        title="Orchestrator",
+        version="0.2.0",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
     app.state.orch = orch
+
+    @app.middleware("http")
+    async def require_token(request: Request, call_next):
+        # Ak je nastavený ORCH_API_TOKEN, každé /api/* volanie musí poslať
+        # `Authorization: Bearer <token>`. Stránka "/" sama žiadne dáta neobsahuje.
+        if token and request.url.path.startswith("/api/"):
+            got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            if not secrets.compare_digest(got.encode(), token.encode()):
+                return JSONResponse({"detail": "Chýba alebo nesedí prístupový token"}, status_code=401)
+        return await call_next(request)
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
@@ -47,7 +71,7 @@ def create_app(
 
     @app.get("/api/info")
     async def info() -> dict:
-        return {"planner": type(planner).__name__, "agents": agents.names()}
+        return {"planner": type(planner).__name__, "agents": agents.names(), "auth": bool(token)}
 
     @app.get("/api/agents")
     async def list_agents() -> list[dict]:

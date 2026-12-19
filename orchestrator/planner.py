@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
+import json
+
 from .agents import CLAUDE_MODEL, AgentInfo
+from .claude_cli import run_claude_cli
 from .schemas import Plan, PlannedStage, PlannedSubtask
 
 PLANNER_SYSTEM = """Si plánovač v orchestrátore AI agentov.
@@ -58,6 +61,29 @@ class ClaudePlanner(Planner):
         if resp.parsed_output is None:
             raise RuntimeError(f"Plánovač nevrátil platný plán (stop_reason={resp.stop_reason}).")
         return resp.parsed_output
+
+
+class ClaudeCLIPlanner(Planner):
+    """Plánovač cez prihlásené `claude` CLI (predplatné) so štruktúrovaným výstupom."""
+
+    def __init__(self, model: str = CLAUDE_MODEL):
+        self.model = model
+
+    async def plan(self, prompt: str, agents: list[AgentInfo]) -> Plan:
+        data = await run_claude_cli(
+            f"Dostupní agenti:\n{_agents_block(agents)}\n\nÚloha:\n{prompt}",
+            system=PLANNER_SYSTEM,
+            model=self.model,
+            json_schema=Plan.model_json_schema(),
+        )
+        out = data.get("structured_output")
+        if out is None:  # záloha: JSON priamo v texte odpovede
+            text = str(data.get("result") or "").strip().removeprefix("```json").removesuffix("```").strip()
+            try:
+                out = json.loads(text)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"Plánovač (claude CLI) nevrátil platný plán: {text[:300]}") from e
+        return Plan.model_validate(out)
 
 
 class StaticPlanner(Planner):
