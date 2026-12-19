@@ -175,3 +175,27 @@ def test_index_page_has_sessions_view(tmp_path):
         html = c.get("/").text
         assert 'href="#/relacie"' in html and "/static/sessions.js" in html
         assert c.get("/static/sessions.js").status_code == 200
+
+
+def test_registry_status_and_name(env, monkeypatch, tmp_path):
+    f = write_session(env, [user("ahoj", "2026-12-19T10:00:00Z")], age=3600)
+    with f.open("a") as fh:
+        fh.write(json.dumps({"type": "agent-name", "agentName": "agent-meno", "sessionId": SID}) + "\n")
+    old = time.time() - 3600
+    os.utime(f, (old, old))
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    entry = {"pid": os.getpid(), "sessionId": SID, "status": "busy", "name": "Môj názov"}
+    (reg / f"{os.getpid()}.json").write_text(json.dumps(entry))
+    monkeypatch.setenv("ORCH_CLAUDE_SESSIONS_DIR", str(reg))
+    idx = cs.SessionIndex()
+    s = idx.list()["sessions"][0]
+    # busy z registra = pracuje, aj keď sa do súboru dlho nezapisovalo
+    assert s["state"] == "active" and s["title"] == "Môj názov"
+    entry.update(status="idle", name="")
+    (reg / f"{os.getpid()}.json").write_text(json.dumps(entry))
+    s = idx.list()["sessions"][0]
+    assert s["state"] == "open" and s["title"] == "agent-meno"
+    # čerstvý zápis, ale proces hlási idle -> nepracuje
+    os.utime(f, None)
+    assert idx.list()["sessions"][0]["state"] == "open"
