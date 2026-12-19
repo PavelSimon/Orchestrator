@@ -52,7 +52,7 @@ Toto zásadne ovplyvňuje návrh adaptérov, preto to uvádzam hneď na začiatk
 | Autentifikácia | párovanie zariadení cez QR kód, potom device token + krátkodobý JWT |
 | Tajomstvá | macOS Keychain (knižnica `keyring`), nie v DB |
 | Adaptéry | jednotné rozhranie `AgentAdapter`. Typy: CLI (predplatné), API, lokálne (OpenAI‑kompatibilné) |
-| Lokálne modely | **Node agent** (malý Python daemon) na každom stroji s GPU, ovláda Ollama / llama.cpp |
+| Lokálne modely | server volá **Ollama HTTP API** na strojoch v LAN priamo (bez vlastného agenta v MVP) |
 
 ---
 
@@ -71,11 +71,10 @@ Toto zásadne ovplyvňuje návrh adaptérov, preto to uvádzam hneď na začiatk
                  │               │    └─ Local: OpenAI‑kompat. endpointy    │
                  │               ├─ Workspace manager (git worktree)        │
                  │               ├─ DB (SQLite) + Event log                 │
-                 │               └─ Node registry                           │
-                 │                      ▲  HTTPS (pairing token)            │
+                 │               └─ Register strojov s modelmi (Node)       │
+                 │                      │  HTTP API Ollama (port 11434)      │
                  │      ┌───────────────┴──────────────┐                    │
-                 │   Node agent (PC s GPU)        Node agent (iný stroj)    │
-                 │   └─ Ollama / llama.cpp        └─ LM Studio / vLLM      │
+                 │   PC s GPU: Ollama              iný stroj: Ollama        │
                  └─────────────────────────────────────────────────────────┘
 ```
 
@@ -122,24 +121,28 @@ class AgentAdapter(Protocol):
 |---|---|---|
 | **CLI (predplatné)** | Claude, Codex, Gemini | podproces `claude -p --output-format stream-json`, `codex exec --json`, `gemini -p --output-format stream-json`; parsovanie JSON riadkov; pracovný adresár = worktree |
 | **API** | Groq, Gemini API, Anthropic API, OpenAI API | HTTP klienti. **[ODHAD]** Na zjednotenie zvažujem LiteLLM ako knižnicu, ale bez neho je to tiež pár desiatok riadkov na poskytovateľa. |
-| **Local** | modely v LAN | OpenAI‑kompatibilný endpoint, ktorý ohlási Node agent (Ollama, llama.cpp server, LM Studio, vLLM to všetky vedia) |
+| **Local** | modely v LAN | Ollama API na strojoch v LAN (adresy v konfigurácii servera). Neskôr aj iné OpenAI‑kompatibilné runtime (llama.cpp server, LM Studio, vLLM). |
 
 Poznámky:
-- CLI agenti bežia **na serveri mac.local**, kde sú prihlásení. **[ODHAD]** Ak by mali bežať aj na iných strojoch (napr. Linux box s výkonnejším CPU), Node agent ich vie spustiť rovnako, len prihlásenie musí byť urobené na tom stroji.
+- CLI agenti (`claude`, `codex`, `gemini`) bežia **iba na serveri mac.local**, kde sú prihlásení. (Potvrdené Pavlom 2026-12-19.)
 - Pre CLI agentov nastavíme režim oprávnení (napr. povolené nástroje, zákaz siete mimo nutných domén), aby agent nemohol robiť nič mimo svojho worktree.
 - **Kvóty:** CLI nástroje nevracajú zostávajúci limit spoľahlivo. Orchestrátor si preto vedie vlastné počítadlo (počet behov a tokeny z `usage` udalostí). Pri chybe „limit reached“ označí agenta ako dočasne nedostupného a router použije fallback.
 
-### 3.4 Lokálne modely a Node agent
+### 3.4 Lokálne modely
 
-Malý Python daemon (rovnaký repozitár, iný entrypoint), ktorý beží na každom stroji v LAN, kde majú bežať modely.
+**Rozhodnutie (potvrdené 2026-12-19):** V MVP nebude vlastný Node agent. Server na `mac.local` volá **HTTP API Ollamy** na strojoch v LAN priamo.
 
-- Pri štarte sa **spáruje** so serverom (rovnaký QR/kód tok ako zariadenia) a potom posiela heartbeat: HW (GPU, VRAM, RAM), bežiace runtime, stiahnuté a načítané modely, vyťaženie.
-- Server cez neho vie: stiahnuť model (`ollama pull`), načítať/uvoľniť ho, zastaviť runtime, zistiť zdravie.
-- Router zohľadňuje VRAM a to, či je model už načítaný (studený štart veľkého modelu trvá desiatky sekúnd).
-- Primárny runtime: **Ollama** (jednoduchá správa modelov cez API). Ďalšie runtime (llama.cpp, LM Studio, vLLM) cez plugin rozhranie.
-- Na samotnom `mac.local` môže Node agent bežať tiež (Apple Silicon zvládne menšie modely).
+- Stroje s modelmi (`Node`) sú v konfigurácii servera: názov, adresa (`http://pc-gpu.local:11434`), voliteľne poznámka o HW.
+- Správa modelov ide cez API Ollamy: zoznam modelov (`/api/tags`), načítané modely a ich pamäť (`/api/ps`), stiahnutie (`/api/pull`), zmazanie (`/api/delete`), načítanie a uvoľnenie cez `keep_alive` (0 = uvoľniť).
+- Inferencia cez OpenAI‑kompatibilný endpoint Ollamy (`/v1/chat/completions`), takže lokálny adaptér je rovnaký ako API adaptér, len s inou adresou.
+- Zdravie: server pravidelne volá `/api/version` a `/api/ps`. Router zohľadní, či je stroj dostupný a či je model už načítaný (studený štart veľkého modelu trvá desiatky sekúnd).
+- Na samotnom `mac.local` môže bežať Ollama tiež (Apple Silicon zvládne menšie modely).
 
-**[OTÁZKA]** Ktoré stroje v LAN majú GPU a aké? Bežia už na nich Ollama alebo LM Studio?
+**Bezpečnosť:** Ollama nemá vlastnú autentifikáciu. Aby bola dostupná z LAN, musí počúvať na sieťovom rozhraní (`OLLAMA_HOST=0.0.0.0`). Odporúčam na každom stroji firewallom povoliť port 11434 iba z IP adresy `mac.local`, prípadne pred Ollamu dať reverse proxy (Caddy) s tokenom.
+
+**Neskôr (mimo MVP):** Ak bude treba údaje, ktoré API Ollamy nedá (vyťaženie GPU, teplota, voľná VRAM mimo Ollamy) alebo správa iných runtime, pridáme malý Node agent (Python daemon) s párovaním ako pri zariadeniach.
+
+**[OTÁZKA]** Ktoré stroje v LAN majú GPU a aké? Beží už na nich Ollama?
 
 ### 3.5 Klienti
 
@@ -160,7 +163,7 @@ Aj v LAN predpokladáme, že sieť nie je úplne dôveryhodná (hostia na Wi‑F
    - **device token** (dlhodobý, odvolateľný, uložený v Keychain/Keystore na zariadení),
    - z neho si pýta **krátkodobý JWT** (15 min) na API a WebSocket.
 3. **Používatelia:** v MVP jeden admin účet (heslo + voliteľne passkey). **[OTÁZKA]** Budú systém používať aj iní ľudia v LAN? Ak áno, pridáme roly (admin / user / viewer).
-4. **Node agenti** sa párujú rovnako a majú vlastný typ tokenu s obmedzenými právami.
+4. **Stroje s Ollamou** sa nepárujú (MVP). Prístup k nim obmedzuje firewall, viď 3.4.
 5. **Tajomstvá** (API kľúče Groq, Gemini atď.) sú v macOS Keychain. DB obsahuje iba odkaz na položku.
 6. **Prístup zvonka** (mimo LAN) v MVP nie je. Ak bude treba, odporúčam Tailscale namiesto otvárania portov.
 
@@ -177,7 +180,7 @@ orchestrator/
 │  │  ├─ planner/
 │  │  ├─ scheduler/
 │  │  ├─ adapters/         # cli/, api/, local/
-│  │  ├─ nodes/            # registry + Node agent entrypoint
+│  │  ├─ nodes/            # register strojov, klient Ollama API
 │  │  ├─ workspace/
 │  │  └─ auth/
 │  ├─ migrations/
@@ -197,7 +200,7 @@ Python nástroje: **uv** (správa závislostí), **ruff**, **pytest**, **mypy/py
 1. **MVP jadro:** FastAPI server, SQLite, doménový model, jeden CLI adaptér (Claude) a jeden API adaptér (Groq), jednoduchý planner, web UI so zoznamom úloh a živým výstupom. Bez autentifikácie, iba `localhost`.
 2. **LAN a bezpečnosť:** HTTPS s lokálnou CA, párovanie zariadení, JWT, PWA na Androide.
 3. **Ďalší poskytovatelia:** Codex, Gemini (CLI aj API), router s fallbackmi a počítadlom kvót.
-4. **Lokálne modely:** Node agent, Ollama, správa modelov v UI.
+4. **Lokálne modely:** klient Ollama API, register strojov, správa modelov v UI.
 5. **Desktop:** Tauri 2 build pre Win/Mac/Linux, tray, notifikácie.
 6. **Pokročilé:** schvaľovacie brány, porovnávanie výstupov viacerých agentov, šablóny úloh, štatistiky nákladov.
 
