@@ -305,3 +305,22 @@ def test_claude_profiles(model, frag):
     from orchestrator.agents import ClaudeCLIAgent
 
     assert frag in ClaudeCLIAgent(model=model).description
+
+
+def test_delete_removes_workdir_and_claude_session(tmp_path, monkeypatch):
+    import re
+
+    router = ScriptRouter([])
+    app, client = make_client(tmp_path, monkeypatch, router)
+    monkeypatch.setenv("ORCH_CLAUDE_PROJECTS_DIR", str(tmp_path / "claude-projects"))
+    convs = app.state.conversations
+    cid = convs.create("x")
+    wd = tmp_path / "conv" / cid
+    proj = tmp_path / "claude-projects" / re.sub(r"[^A-Za-z0-9]", "-", str(wd))
+    proj.mkdir(parents=True)
+    (proj / "s.jsonl").write_text("{}\n")
+    other = tmp_path / "claude-projects" / "-iny-projekt"
+    other.mkdir()
+    assert wd.is_dir()
+    assert client.delete(f"/api/conversations/{cid}").status_code == 204
+    assert not wd.exists() and not proj.exists() and other.is_dir()
