@@ -105,6 +105,26 @@ a najnáročnejšie úlohy. Pri každom tásku a pri plánovaní je pás kontext
 Stav limitov predplatného (5-hodinový a týždenný) berie orchestrátor z udalostí `rate_limit_event`,
 ktoré claude CLI posiela pri `--output-format stream-json`. Drží ho len v pamäti, takže po reštarte
 servera sa zobrazí až po prvom volaní Claude.
+### Stránka Relácie (Claude Code na serveri)
+
+Na `http://<server>:8000/#/relacie` je prehľad relácií Claude Code, ktoré bežia alebo
+bežali na serveri pod tým istým účtom ako orchestrátor: priečinok projektu, názov alebo
+prvé zadanie, posledná aktivita, stav (*pracuje* / *otvorená* / *neaktívna*) a spotreba
+tokenov (vrátane cache a podagentov). Stránka je len na čítanie a obnovuje sa každých 5 s.
+
+Server iba číta lokálne súbory `~/.claude/projects/*/*.jsonl`; dáta neodchádzajú mimo
+server, nikam sa neukladajú a zadania sa skracujú na 200 znakov. Nastavenia v `.env`:
+
+| Premenná | Predvolene | Význam |
+|---|---|---|
+| `ORCH_CLAUDE_SESSIONS` | `1` | `0` stránku aj API vypne |
+| `ORCH_CLAUDE_PROJECTS_DIR` | `$CLAUDE_CONFIG_DIR/projects` alebo `~/.claude/projects` | odkiaľ čítať |
+| `ORCH_CLAUDE_ACTIVE_SECONDS` | `120` | zápis za posledných N s = *pracuje* |
+
+Formát týchto súborov Claude Code oficiálne nedokumentuje, preto je čítanie zhovievavé
+a odhady sú v kóde označené `GUESS` (napr. názov z `/rename`, podagenti v podpriečinku
+`subagents/`, register bežiacich procesov v `~/.claude/sessions/`). Relácie, ktoré spúšťa
+sám orchestrátor (`claude -p` bez ukladania relácie), sa tu neukážu.
 
 ### Trvalý beh na macOS (launchd)
 
@@ -143,7 +163,8 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `GET` | `/api/stats?days=30&tz_offset=60` | spotreba podľa providera, modelu, dňa a úlohy, limity |
 | `GET` | `/api/cli`, `/api/cli/{nástroj}` | stav CLI (claude, codex, gemini) |
 | `POST` | `/api/cli/{nástroj}/login` | otvorí na serveri Terminál s prihlásením do CLI |
-| `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/nastavenia` = Nastavenia |
+| `GET` | `/api/claude-sessions?limit=50` | relácie Claude Code na serveri (len na čítanie) |
+| `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/relacie` = Relácie, `#/nastavenia` = Nastavenia |
 
 ## Štruktúra
 
@@ -157,11 +178,12 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/settings.py` – nastavenia z webu nad `.env`, tajomstvá
 - `orchestrator/cli_tools.py` – stav a prihlásenie CLI nástrojov (Terminál na serveri)
 - `orchestrator/stats.py` – agregácia spotreby pre `/api/stats`
+- `orchestrator/claude_sessions.py` – prehľad lokálnych relácií Claude Code (`~/.claude/projects`)
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),
   každý pokus je samostatný Run, opakovanie až 3× s exponenciálnym odkladom
 - `orchestrator/app.py` – FastAPI server
-- `orchestrator/static/index.html` – stavová stránka, `settings.js` / `settings.css` – Nastavenia
+- `orchestrator/static/index.html` – stavová stránka, `settings.js` / `settings.css` – Nastavenia, `sessions.js` – Relácie
 
 ## Predpoklady a odhady (na potvrdenie)
 
@@ -191,3 +213,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 ```bash
 pytest
 ```
+
+## Licencia
+
+MIT, pozri [LICENSE](LICENSE).
