@@ -119,9 +119,18 @@ aj v starších konverzáciách), počet táskov na ťah, zhrnutie výsledkov a 
 orchestrátor zadávať prácu. Bez Claude cez CLI konverzácie fungujú v núdzovom režime: všetko ide na
 prvý lokálny model s posledným pár správami ako kontextom.
 
-Obmedzenia (zatiaľ): orchestrátor aj vykonávatelia v konverzácii len píšu text, nepracujú so súbormi
-(na to sú Relácie); orchestrátor beží na serveri, nie na uzle s Node agentom; Claude API (kľúč) ako
-orchestrátor konverzácií nie je.
+**Konverzácia v relácii Claude Code.** Na stránke Relácie tlačidlo *Pokračovať v konverzácii*
+(na serveri aj na počítači s Node agentom) otvorí konverzáciu naviazanú na tú reláciu; k jednej relácii
+je vždy tá istá konverzácia. Orchestrátorom je vtedy samotná relácia: každá správa spustí
+`claude -p --resume <id> --json-schema …` v jej priečinku, takže pracuje so súbormi a pamätá si všetko
+doterajšie. Jednoduchšie časti môže zadať lacnejším modelom a ich výsledky potom sama zapracuje.
+História relácie spred konverzácie je zobrazená nad správami. *Začať konverzáciu* pri novej relácii
+na uzle spustí `claude -p` v zvolenom priečinku. Každé pokračovanie relácie je krok v Úlohách
+(ako doteraz), delegované tásky majú vlastnú úlohu. Štruktúrované rozhodnutie na uzle vyžaduje Node agenta
+0.2.0+ (aktualizácia = inštalačný príkaz bez tokenu); starší agent funguje, rozhodnutie sa len číta z textu.
+
+Obmedzenia (zatiaľ): samostatná konverzácia (bez relácie) len píše text; novú reláciu na serveri
+(bez Node agenta) zatiaľ začať nejde; Claude API (kľúč) ako orchestrátor konverzácií nie je.
 
 ### Štatistiky
 
@@ -255,7 +264,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `GET` / `POST` | `/api/nodes/{id}/runs` | nové relácie na uzle / `{"cwd", "prompt", "permission_mode"}` spustí novú |
 | `POST` | `/api/agent/heartbeat`, `/api/agent/jobs`, `GET /api/agent/commands` | len pre Node agenta (token uzla) |
 | `GET` | `/node/install.sh`, `/node/agent.tar.gz` | inštalátor a moduly agenta (verejný kód, bez tajomstiev) |
-| `GET` / `POST` | `/api/conversations` | zoznam konverzácií (`?archived=true`) / `{"title", "model", "message"}` nová |
+| `GET` / `POST` | `/api/conversations` | zoznam konverzácií (`?archived=true`) / `{"title", "model", "message"}` nová, `{"session": {"node", "sid" alebo "cwd"}, "permission_mode"}` v relácii Claude Code |
 | `GET` | `/api/conversations/{id}?after=0` | konverzácia a jej správy od poradia `after` |
 | `PATCH` / `DELETE` | `/api/conversations/{id}` | `{"title", "model", "archived"}` / zmazanie |
 | `POST` | `/api/conversations/{id}/messages` | `{"text"}` nová správa, orchestrátor odpovie na pozadí |

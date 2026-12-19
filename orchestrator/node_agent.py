@@ -192,7 +192,8 @@ class Agent:
                 data = await asyncio.to_thread(cr.history, str(args.get("sid", "")), int(args.get("limit", 40)))
             elif kind == "resume":
                 data = self.resumer.start(
-                    str(args.get("sid", "")), str(args.get("prompt", "")), str(args.get("permission_mode", "default"))
+                    str(args.get("sid", "")), str(args.get("prompt", "")), str(args.get("permission_mode", "default")),
+                    args.get("json_schema"),
                 ).as_dict()
             elif kind == "run":
                 data = self.resumer.start_new(
@@ -200,6 +201,7 @@ class Agent:
                     str(args.get("prompt", "")),
                     str(args.get("permission_mode", "default")),
                     workdirs(),
+                    args.get("json_schema"),
                 ).as_dict()
             elif kind == "stop":
                 data = (await self.resumer.stop(str(args.get("key", "")))).as_dict()

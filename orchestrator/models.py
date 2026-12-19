@@ -193,6 +193,12 @@ class Conversation(_Common, Base):
     pending_context: Mapped[str | None] = mapped_column(Text, default=None)
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     archived: Mapped[bool | None] = mapped_column(default=False)
+    # Konverzácia naviazaná na reláciu Claude Code (stránka Relácie): orchestrátorom je
+    # samotná relácia, pokračuje sa v nej cez `claude -p --resume` v jej priečinku.
+    cc_node: Mapped[str | None] = mapped_column(String(64), default=None)  # "server" alebo id uzla
+    cc_session_id: Mapped[str | None] = mapped_column(String(128), default=None, index=True)
+    cc_cwd: Mapped[str | None] = mapped_column(Text, default=None)
+    permission_mode: Mapped[str | None] = mapped_column(String(32), default=None)
 
     messages: Mapped[list[ConversationMessage]] = relationship(
         back_populates="conversation", order_by="ConversationMessage.seq", cascade="all, delete-orphan"

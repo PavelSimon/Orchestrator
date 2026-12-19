@@ -47,16 +47,25 @@ class NodeRunIn(ResumeIn):
     cwd: str
 
 
+class SessionBind(BaseModel):
+    node: str = "server"  # "server" alebo id uzla s Node agentom
+    sid: str | None = None  # existujúca relácia Claude Code
+    cwd: str | None = None  # nová relácia v tomto priečinku (len uzol)
+
+
 class ConversationIn(BaseModel):
     title: str | None = None
     model: str | None = None
     message: str | None = None  # prvá správa (voliteľná)
+    session: SessionBind | None = None  # konverzácia v relácii Claude Code
+    permission_mode: str = "default"
 
 
 class ConversationPatch(BaseModel):
     title: str | None = None
     model: str | None = None
     archived: bool | None = None
+    permission_mode: str | None = None
 
 
 class MessageIn(BaseModel):
@@ -149,11 +158,75 @@ def create_app(
         # musela posielať celá); bez CLI ide všetko na prvý lokálny model.
         return conversations.StaticRouter(executors)
 
-    convs = conversations.ConversationManager(sessions, orch, current_settings, make_router)
-
     resumer = claude_resume.ResumeManager(on_change=record_server_job)
     hub = node_hub.NodeHub(on_jobs=record_node_jobs)
 
+    class SessionRunner(conversations.SessionRunner):
+        """Ťah konverzácie v relácii Claude Code: `claude -p --resume` na serveri alebo cez Node agenta."""
+
+        async def run(self, node, sid, cwd, prompt, permission_mode, json_schema, on_start=None):  # noqa: ANN001
+            if node == "server":
+                return await self._local(sid, prompt, permission_mode, json_schema, on_start)
+            return await self._node(node, sid, cwd, prompt, permission_mode, json_schema, on_start)
+
+        async def _local(self, sid, prompt, mode, schema, on_start):  # noqa: ANN001
+            if not sid:
+                raise RuntimeError("Nová relácia na serveri sa zatiaľ nedá spustiť, len na počítači s Node agentom")
+            try:
+                job = resumer.start(sid, prompt, mode, schema)
+            except claude_resume.ResumeError as e:
+                raise RuntimeError(str(e)) from e
+            if on_start:
+                on_start(job.as_dict())
+            try:
+                await asyncio.shield(job.task)
+            except asyncio.CancelledError:
+                if job.status == "running":
+                    await resumer.stop(job.key)
+                raise
+            return job.as_dict()
+
+        async def _node(self, node_id, sid, cwd, prompt, mode, schema, on_start):  # noqa: ANN001
+            with sessions() as s:
+                node = s.get(Node, node_id)
+            if not node or node.token_hash is None:
+                raise RuntimeError("Počítač nemá Node agenta")
+            args = {"prompt": prompt, "permission_mode": mode, "json_schema": schema}
+            kind = "resume" if sid else "run"
+            args.update({"sid": sid} if sid else {"cwd": cwd})
+            try:
+                job = await hub.call(node_id, kind, args)
+            except node_hub.NodeCallError as e:
+                raise RuntimeError(f"{node.hostname}: {e}") from e
+            key = str(job.get("key") or sid)
+            hub.live(node_id).jobs[key] = job
+            hub.notify(node_id, [job])
+            if on_start:
+                on_start(job)
+            deadline = asyncio.get_running_loop().time() + claude_resume.timeout() + 120
+            try:
+                while True:
+                    await asyncio.sleep(1)
+                    j = hub.live(node_id).jobs.get(key)
+                    if j and j.get("status") != "running":
+                        return j
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise RuntimeError(f"{node.hostname}: relácia neskončila včas (alebo je počítač offline)")
+            except asyncio.CancelledError:
+                try:
+                    await hub.call(node_id, "stop", {"key": key}, 10)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
+        def current(self, node, key):  # noqa: ANN001
+            if node == "server":
+                job = resumer.jobs.get(key)
+                return job.as_dict() if job else None
+            live = hub.nodes.get(node)
+            return live.jobs.get(key) if live else None
+
+    convs = conversations.ConversationManager(sessions, orch, current_settings, make_router, SessionRunner())
     def node_for_token(raw: str) -> str | None:
         if not raw:
             return None
@@ -587,7 +660,20 @@ def create_app(
 
     @app.post("/api/conversations", status_code=201)
     async def conversation_create(body: ConversationIn) -> dict:
-        cid = convs.create(body.title, body.model)
+        try:
+            if body.session:
+                if body.session.node != "server":
+                    _node_or_404(body.session.node)
+                elif not body.session.sid:
+                    raise HTTPException(400, "Nová relácia sa dá začať len na počítači s Node agentom")
+                else:  # priečinok relácie na serveri zistíme sami
+                    f = claude_resume.session_file(body.session.sid)
+                    body.session.cwd = (await asyncio.to_thread(claude_resume.session_cwd, f) if f else None) or body.session.cwd
+                cid = convs.for_session(body.session.node, body.session.sid, body.session.cwd, body.title, body.permission_mode)
+            else:
+                cid = convs.create(body.title, body.model)
+        except conversations.ConversationError as e:
+            raise _conv_err(e) from e
         if body.message and body.message.strip():
             try:
                 convs.send(cid, body.message)
@@ -605,7 +691,7 @@ def create_app(
     @app.patch("/api/conversations/{cid}")
     async def conversation_patch(cid: str, body: ConversationPatch) -> dict:
         try:
-            return convs.update(cid, body.title, body.model, body.archived)
+            return convs.update(cid, body.title, body.model, body.archived, body.permission_mode)
         except conversations.ConversationError as e:
             raise _conv_err(e) from e
 

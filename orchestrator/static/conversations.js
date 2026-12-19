@@ -14,6 +14,8 @@ const Conversations = (() => {
   const drafts = new Map();      // id -> rozpísaná správa
   let error = "";
   let stickBottom = true;
+  let nodes = {};                // id uzla -> hostname
+  const sessHist = new Map();    // id konverzácie -> {messages} | {error} (história relácie pred konverzáciou)
 
   async function json(r) {
     const body = await r.json().catch(() => ({}));
@@ -46,11 +48,15 @@ const Conversations = (() => {
         : "odpovedá sám";
       const tasks = deleg ? `<ul class="route-tasks">${meta.tasks.map(t =>
         `<li><b>${esc(t.agent)}</b> – ${esc(t.title)}${t.why ? ` <span class="muted">(${esc(t.why)})</span>` : ""}</li>`).join("")}</ul>` : "";
+      const tools = (meta.tools || []).length
+        ? `<details class="small"><summary class="muted">Relácia sama použila ${meta.tools.length} nástroj(ov)</summary><div class="msg-tools muted">${meta.tools.map(esc).join("<br>")}</div></details>` : "";
+      const denied = (meta.denials || []).length
+        ? `<div class="note warn small">Odmietnuté nástroje (nie sú povolené v nastaveniach Claude Code): ${meta.denials.map(esc).join(", ")}</div>` : "";
       const unknown = (meta.unknown_agents || []).length
         ? `<div class="muted small">Neznámych vykonávateľov orchestrátor vynechal: ${meta.unknown_agents.map(esc).join(", ")}</div>` : "";
       return `<div class="cmsg route ${deleg ? "deleg" : ""}"><div class="route-head"><span class="route-ico" aria-hidden="true">⇄</span>
           <b>Orchestrátor ${head}</b> <span class="muted small">${who}${tokens(meta.usage)}${taskLink(meta.task_id)}</span> ${when}</div>
-        <div class="route-why">${esc(m.content)}</div>${tasks}${unknown}</div>`;
+        <div class="route-why">${esc(m.content)}</div>${tasks}${tools}${denied}${unknown}</div>`;
     }
     if (m.role === "delegation") {
       const rs = meta.results || [];
@@ -61,13 +67,49 @@ const Conversations = (() => {
           ${r.error ? `<div class="err small">${esc(r.error)}</div>` : ""}${r.result ? `<pre>${esc(r.result)}</pre>` : ""}</div>`).join("")}
       </details>`;
     }
+    const extra = m.role === "assistant" && (meta.tools || []).length
+      ? `<details class="small"><summary class="muted">${meta.tools.length} nástroj(ov) pri zapracovaní</summary><div class="msg-tools muted">${meta.tools.map(esc).join("<br>")}</div></details>` : "";
     const by = m.role === "assistant" && meta.by ? ` <span class="muted small">(${esc(meta.by)}${meta.summarized === false ? ", bez zhrnutia" : ""})</span>` : "";
-    return `<div class="cmsg ${esc(m.role)}"><div class="msg-who">${ROLE[m.role] || esc(m.role)}${by} ${when}</div>${text(m.content)}</div>`;
+    return `<div class="cmsg ${esc(m.role)}"><div class="msg-who">${ROLE[m.role] || esc(m.role)}${by} ${when}</div>${text(m.content)}${extra}</div>`;
+  }
+
+  // História relácie Claude Code spred vzniku konverzácie (čítaná zo súborov relácie).
+  function sessionHistory() {
+    const h = sessHist.get(current);
+    if (!conv.cc.session_id) return `<p class="muted small">Nová relácia – vznikne prvou správou.</p>`;
+    if (!h) return `<p class="muted small">Načítavam históriu relácie…</p>`;
+    if (h.error) return `<p class="muted small">História relácie sa nedá načítať: ${esc(h.error)}</p>`;
+    const since = new Date(conv.created_at);
+    const before = h.messages.filter(m => !m.at || new Date(m.at) < since);
+    if (!before.length) return "";
+    return `<details class="cmsg sess-before" ${msgs.length ? "" : "open"}><summary class="muted small">História relácie pred touto konverzáciou
+        (${h.total > h.messages.length ? `posledných ${before.length} z ${h.total}` : before.length} správ)</summary>
+      ${before.map(m => `<div class="msg ${m.role}"><div class="msg-who">${m.role === "user" ? "Ty" : "Claude"} <span class="muted small">${esc(fmtTime(m.at))}</span></div>
+        ${m.text ? text(m.text) : ""}${(m.tools || []).length ? `<div class="msg-tools muted small">${m.tools.map(esc).join("<br>")}</div>` : ""}</div>`).join("")}
+    </details>`;
+  }
+
+  function liveBlock() {
+    const j = conv.live;
+    const items = j && (j.items || []).slice(-12).map(i => i.type === "tool"
+      ? `<div class="msg-tools muted small">${esc(i.text)}</div>` : `<div class="msg-text small">${esc(i.text.slice(0, 1200))}</div>`).join("");
+    return `<div class="cmsg thinking"><span class="badge running">${conv.cc ? "relácia pracuje" : "orchestrátor pracuje"}</span>${items ? `<div class="live-items">${items}</div>` : ""}</div>`;
+  }
+
+  async function loadSessionHistory() {
+    const cc = conv && conv.cc;
+    if (!cc || !cc.session_id || sessHist.has(current)) return;
+    const base = cc.node === "server" ? "/api" : `/api/nodes/${encodeURIComponent(cc.node)}`;
+    const id = current;
+    try {
+      sessHist.set(id, await api(`${base}/claude-sessions/${encodeURIComponent(cc.session_id)}/history?limit=60`).then(json));
+    } catch (e) { sessHist.set(id, { error: e.message }); }
+    if (id === current) render();
   }
 
   function listHtml() {
     const items = list.map(c => `<a class="conv-item ${c.id === current ? "active" : ""}" href="#/konverzacie/${encodeURIComponent(c.id)}">
-        <div class="conv-title">${esc(c.title)}${c.status === "busy" ? ` <span class="badge running">pracuje</span>` : ""}</div>
+        <div class="conv-title">${c.cc ? `<span class="conv-kind" title="Relácia Claude Code">⌘</span> ` : ""}${esc(c.title)}${c.status === "busy" ? ` <span class="badge running">pracuje</span>` : ""}</div>
         <div class="muted small conv-prev">${esc(c.preview || "bez správ")}</div>
         <div class="muted small">${esc(fmtTime(c.last_message_at || c.created_at))} · ${c.messages} správ</div></a>`).join("");
     return `<aside class="conv-list">
@@ -95,24 +137,33 @@ const Conversations = (() => {
     }
     if (!conv) return `<section class="conv-chat"><p class="muted">Načítavam…</p></section>`;
     const busy = conv.status === "busy";
-    const resume = conv.session_id
+    const cc = conv.cc;
+    const host = cc ? (cc.node === "server" ? "server" : nodes[cc.node] || "počítač") : "";
+    const resume = cc ? (cc.session_id
+      ? `<details class="small conv-term"><summary class="muted">Pokračovať v termináli</summary>
+          <pre class="errlog">cd ${esc(JSON.stringify(cc.cwd || "?"))} &amp;&amp; claude --resume ${esc(cc.session_id)}</pre>
+          <div class="muted">Kým je relácia otvorená v termináli alebo v appke, správy odtiaľto sa neodošlú (dva procesy by zapisovali naraz).</div></details>` : "")
+      : conv.session_id
       ? `<details class="small conv-term"><summary class="muted">Pokračovať v termináli na serveri</summary>
           <pre class="errlog">cd ${esc(JSON.stringify(conv.workdir))} &amp;&amp; claude --resume ${esc(conv.session_id)}</pre>
           <div class="muted">Je to tá istá relácia orchestrátora. Kým v nej pracuješ v termináli, neposielaj sem správy.</div></details>` : "";
     return `<section class="conv-chat">
       <header class="conv-head">
         <div class="conv-head-main"><h3>${esc(conv.title)}</h3>
-          <div class="muted small">Orchestrátor: ${esc(conv.model || "model z Nastavení")}${conv.archived ? " · archivovaná" : ""}</div></div>
+          <div class="muted small">${cc
+            ? `Relácia Claude Code na <b>${esc(host)}</b> · <code>${esc(cc.cwd || "?")}</code>${cc.session_id ? ` · <a href="#/relacie/${encodeURIComponent(cc.node)}/${encodeURIComponent(cc.session_id)}">v Reláciách</a>` : ""}`
+            : `Orchestrátor: ${esc(conv.model || "model z Nastavení")}`}${conv.archived ? " · archivovaná" : ""}</div>
+          ${cc ? `<label class="chk small"><input type="checkbox" data-act="mode" ${cc.permission_mode === "acceptEdits" ? "checked" : ""}> úpravy súborov bez pýtania</label>` : ""}</div>
         <div class="row gap">
           <button class="ghost" type="button" data-act="rename">Premenovať</button>
-          <button class="ghost" type="button" data-act="model">Model</button>
+          ${cc ? "" : `<button class="ghost" type="button" data-act="model">Model</button>`}
           <button class="ghost" type="button" data-act="archive">${conv.archived ? "Obnoviť" : "Archivovať"}</button>
           <button class="ghost danger" type="button" data-act="delete" ${busy ? "disabled" : ""}>Zmazať</button>
         </div>
       </header>
       ${resume}
-      <div class="conv-msgs" id="conv-msgs">${msgs.map(msgHtml).join("") || `<p class="muted">Napíš prvú správu.</p>`}
-        ${busy ? `<div class="cmsg thinking"><span class="badge running">orchestrátor pracuje</span></div>` : ""}</div>
+      <div class="conv-msgs" id="conv-msgs">${cc ? sessionHistory() : ""}${msgs.map(msgHtml).join("") || (cc ? "" : `<p class="muted">Napíš prvú správu.</p>`)}
+        ${busy ? liveBlock() : ""}</div>
       ${error ? `<div class="note err">${esc(error)}</div>` : ""}
       <form class="conv-form">
         <textarea name="text" rows="3" placeholder="${busy ? "Počkaj, kým orchestrátor dokončí odpoveď…" : "Správa (Enter odošle, Shift+Enter nový riadok)"}">${esc(drafts.get(current) || "")}</textarea>
@@ -157,8 +208,9 @@ const Conversations = (() => {
     try {
       await Promise.all([loadList(), loadCurrent(full)]);
       // Prepisuj len keď sa niečo zmenilo, aby sa nerušilo písanie.
-      const sig = JSON.stringify([list.map(c => [c.id, c.status, c.messages, c.title]), conv && [conv.status, conv.title, conv.model, conv.archived], msgs.length]);
+      const sig = JSON.stringify([list.map(c => [c.id, c.status, c.messages, c.title]), conv && [conv.status, conv.title, conv.model, conv.archived, conv.cc, (conv.live?.items || []).length], msgs.length]);
       if (full || sig !== tick.sig) { tick.sig = sig; render(); }
+      loadSessionHistory();
     } catch (e) { /* server dočasne nedostupný */ }
   }
 
@@ -223,6 +275,7 @@ const Conversations = (() => {
       current = id || null;
       if (changed) { conv = null; msgs = []; error = ""; stickBottom = true; }
       agents = await api("/api/agents").then(json).catch(() => []);
+      nodes = Object.fromEntries((await api("/api/nodes").then(json).catch(() => [])).map(n => [n.id, n.hostname]));
       await tick(true);
       clearInterval(timer);
       timer = setInterval(() => { if (!document.hidden) tick(); }, 1500);

@@ -102,6 +102,8 @@ class RouterResult:
     usage: dict | None
     session_id: str | None
     ready: bool
+    tools: list[str] | None = None  # čo orchestrátor sám urobil (relácia Claude Code)
+    denials: list[str] | None = None  # odmietnuté nástroje
 
 
 class Router(ABC):
@@ -199,6 +201,86 @@ class StaticRouter(Router):
         return RouterResult(None, "", None, st.session_id, False)
 
 
+class SessionRunner(ABC):
+    """Spúšťa `claude -p --resume` v relácii Claude Code na serveri alebo na uzle (app.py)."""
+
+    @abstractmethod
+    async def run(
+        self, node: str, sid: str | None, cwd: str | None, prompt: str, permission_mode: str, json_schema: dict | None,
+        on_start=None,  # noqa: ANN001 – volá sa so stavom úlohy hneď po spustení
+    ) -> dict:
+        """Počká na koniec a vráti stav úlohy (claude_resume.Job.as_dict())."""
+
+    def current(self, node: str, key: str) -> dict | None:
+        """Priebežný stav bežiacej úlohy (pre UI)."""
+        return None
+
+
+@dataclass
+class SessionRef:
+    node: str  # "server" alebo id uzla
+    sid: str | None  # None = nová relácia v priečinku cwd (zatiaľ len na uzle)
+    cwd: str | None
+    permission_mode: str
+
+
+def _decision_from_job(job: dict) -> RouteDecision:
+    out = job.get("structured_output")
+    if isinstance(out, dict):
+        try:
+            return RouteDecision.model_validate(out)
+        except ValueError:
+            pass
+    text = str(job.get("result") or "").strip()
+    # Starší Node agent bez --json-schema: JSON môže byť v texte odpovede.
+    i, j = text.find("{"), text.rfind("}")
+    if 0 <= i < j:
+        try:
+            return RouteDecision.model_validate_json(text[i : j + 1])
+        except ValueError:
+            pass
+    return RouteDecision(route="self", reason="Relácia odpovedala priamo.", answer=text)
+
+
+class SessionRouter(Router):
+    """Orchestrátorom je samotná relácia Claude Code (s nástrojmi v jej priečinku)."""
+
+    label = "relácia Claude Code"
+    ai = True
+
+    def __init__(self, runner: SessionRunner, ref: SessionRef, on_start=None):  # noqa: ANN001
+        self.runner = runner
+        self.ref = ref
+        self.on_start = on_start  # stav úlohy hneď po spustení – pre priebeh v UI
+
+    async def _run(self, prompt: str, schema: dict | None) -> dict:
+        job = await self.runner.run(
+            self.ref.node, self.ref.sid, self.ref.cwd, prompt, self.ref.permission_mode, schema, on_start=self.on_start
+        )
+        if job.get("status") == "error":
+            raise RuntimeError(str(job.get("error") or "relácia skončila chybou"))
+        if job.get("status") == "stopped":
+            raise RuntimeError("Relácia bola zastavená")
+        self.ref.sid = job.get("result_session_id") or job.get("session_id") or self.ref.sid
+        self.ref.cwd = self.ref.cwd or job.get("cwd") or None
+        return job
+
+    @staticmethod
+    def _tools(job: dict) -> list[str]:
+        return [i["text"] for i in job.get("items") or [] if isinstance(i, dict) and i.get("type") == "tool"][:50]
+
+    async def decide(self, st: OrchState, prompt: str) -> RouterResult:
+        job = await self._run(prompt, RouteDecision.model_json_schema())
+        # Spotrebu relácie zapisuje do Úloh session_tasks (každé pokračovanie), tu by sa zdvojila.
+        return RouterResult(_decision_from_job(job), "", None, self.ref.sid, True, self._tools(job),
+                            list(job.get("permission_denials") or []))  # fmt: skip
+
+    async def fold(self, st: OrchState, prompt: str) -> RouterResult:
+        job = await self._run(prompt, None)
+        return RouterResult(None, str(job.get("result") or "").strip(), None, self.ref.sid, True, self._tools(job),
+                            list(job.get("permission_denials") or []))  # fmt: skip
+
+
 def reseed_preamble(history: list[tuple[str, str]]) -> str:
     lines = [
         "[Pokračujeme v staršej konverzácii; pôvodná relácia sa stratila. Doterajší priebeh (skrátene):]"
@@ -226,6 +308,41 @@ def turn_prompt(text: str, agents: list[AgentInfo], rules: str, delegate: bool, 
         parts.append("[Delegovanie je teraz vypnuté alebo nie je komu delegovať: odpovedz sám (route=self).]")
     parts.append(f"[Správa používateľa:]\n{text}")
     return "\n\n".join(parts)
+
+
+SESSION_GUIDE = """[Pokyny orchestrátora – používateľ ich nevidí]
+Pracuješ ako orchestrátor aplikácie Orchestrátor v tejto relácii Claude Code. Nástroje v tomto
+priečinku môžeš používať ako zvyčajne. Ak však správu alebo jej samostatnú časť zvládne lacnejší
+vykonávateľ zo zoznamu nižšie, nerob ju sám: vráť route="delegate" s táskami. Vykonávatelia nevidia
+túto reláciu ani súbory, takže do "instructions" vlož všetko potrebné (napr. obsah súborov, presné
+zadanie a formát výsledku). Výsledky ti potom pošlem a ty ich skontroluješ a zapracuješ (napr. zapíšeš
+do súborov). Inak urob prácu sám a vráť route="self" s odpoveďou používateľovi v "answer".
+Do "reason" napíš jednou vetou, prečo si zvolil túto cestu.
+Výsledok vráť ako JSON s kľúčmi route, reason, answer, tasks[{agent,title,instructions,why}]."""
+
+
+def session_turn_prompt(
+    text: str, agents: list[AgentInfo], rules: str, delegate: bool, max_tasks: int, pending: str | None
+) -> str:
+    """Správa používateľa ide prvá (je to aj názov záznamu v Úlohách a v histórii relácie)."""
+    parts = [text, SESSION_GUIDE]
+    if pending:
+        parts.append(f"[Výsledky delegovaných táskov z minulého ťahu, používateľ ich už videl:]\n{pending}")
+    if delegate and agents:
+        parts.append(f"[Vykonávatelia (najviac {max_tasks} táskov naraz):]\n{executors_block(agents)}")
+        parts.append(f"[Pravidlá smerovania od používateľa:]\n{rules.strip() or '(žiadne)'}")
+    else:
+        parts.append("[Delegovanie je teraz vypnuté: urob to sám (route=self).]")
+    return "\n\n".join(parts)
+
+
+def session_fold_prompt(results: list[dict]) -> str:
+    return (
+        "[Výsledky delegovaných táskov:]\n"
+        + results_block(results)
+        + "\n\n[Skontroluj ich, podľa potreby ich zapracuj do súborov v tomto priečinku a napíš používateľovi "
+        "odpoveď. Ak niečo zlyhalo alebo je zlé, oprav to sám alebo to povedz.]"
+    )
 
 
 def results_block(results: list[dict]) -> str:
@@ -283,12 +400,14 @@ class ConversationError(Exception):
 class ConversationManager:
     """Konverzácie v DB a ťahy bežiace na pozadí (najviac jeden naraz v konverzácii)."""
 
-    def __init__(self, sessions: sessionmaker, orch, settings_fn, router_fn) -> None:  # noqa: ANN001
+    def __init__(self, sessions: sessionmaker, orch, settings_fn, router_fn, runner: SessionRunner | None = None) -> None:  # noqa: ANN001
         self.sessions = sessions
         self.orch = orch
         self.settings_fn = settings_fn  # () -> settings.Settings
         self.router_fn = router_fn  # (Settings, executors) -> Router
+        self.runner = runner  # pokračovanie relácií Claude Code (server / uzol)
         self.turns: dict[str, asyncio.Task] = {}
+        self.live: dict[str, tuple[str, str]] = {}  # id konverzácie -> (uzol, kľúč bežiacej úlohy relácie)
 
     # --- životný cyklus --------------------------------------------------
 
@@ -317,6 +436,33 @@ class ConversationManager:
             wd = conversations_dir() / c.id
             wd.mkdir(parents=True, exist_ok=True, mode=0o700)
             c.workdir = str(wd)
+            s.commit()
+            return c.id
+
+    def for_session(
+        self, node: str, sid: str | None, cwd: str | None = None, title: str | None = None, permission_mode: str = "default"
+    ) -> str:
+        """Konverzácia naviazaná na reláciu Claude Code; k jednej relácii je vždy tá istá konverzácia."""
+        if self.runner is None:
+            raise ConversationError(503, "Pokračovanie relácií nie je k dispozícii")
+        if permission_mode not in ("default", "acceptEdits"):
+            raise ConversationError(400, "Nepovolený režim povolení")
+        with self.sessions() as s:
+            if sid:
+                c = s.scalar(select(Conversation).where(Conversation.cc_node == node, Conversation.cc_session_id == sid))
+                if c is not None:
+                    c.archived = False
+                    if cwd and not c.cc_cwd:
+                        c.cc_cwd = cwd
+                    s.commit()
+                    return c.id
+            elif not cwd:
+                raise ConversationError(400, "Nová relácia potrebuje priečinok")
+            c = Conversation(
+                title=(title or "").strip()[:255] or DEFAULT_TITLE, cc_node=node, cc_session_id=sid, cc_cwd=cwd,
+                permission_mode=permission_mode,
+            )  # fmt: skip
+            s.add(c)
             s.commit()
             return c.id
 
@@ -350,13 +496,23 @@ class ConversationManager:
                 .where(ConversationMessage.conversation_id == cid, ConversationMessage.seq > after)
                 .order_by(ConversationMessage.seq)
             ).all()
-            return {**self._conv_out(c), "messages_out": [self._msg_out(m) for m in msgs]}
+            out = {**self._conv_out(c), "messages_out": [self._msg_out(m) for m in msgs]}
+        live = self.live.get(cid)
+        out["live"] = self.runner.current(*live) if live and self.runner and c.status == "busy" else None
+        return out
 
-    def update(self, cid: str, title: str | None = None, model: str | None = None, archived: bool | None = None) -> dict:
+    def update(
+        self, cid: str, title: str | None = None, model: str | None = None, archived: bool | None = None,
+        permission_mode: str | None = None,
+    ) -> dict:  # fmt: skip
         with self.sessions() as s:
             c = s.get(Conversation, cid)
             if c is None:
                 raise ConversationError(404, "Konverzácia neexistuje")
+            if permission_mode is not None:
+                if permission_mode not in ("default", "acceptEdits"):
+                    raise ConversationError(400, "Nepovolený režim povolení")
+                c.permission_mode = permission_mode
             if title is not None and title.strip():
                 c.title = title.strip()[:255]
             if model is not None:
@@ -417,6 +573,7 @@ class ConversationManager:
         try:
             with self.sessions() as s:
                 c = s.get(Conversation, cid)
+                bound = c.cc_node is not None
                 model = c.model or cfg.conv_model or cfg.claude_model
                 history = [
                     (m.role, m.content)
@@ -427,45 +584,65 @@ class ConversationManager:
                     )
                 ]
                 st = OrchState(c.orch_session_id, bool(c.orch_session_ready), c.workdir or "", model, history)
+                ref = SessionRef(c.cc_node, c.cc_session_id, c.cc_cwd, c.permission_mode or "default") if bound else None
                 pending, title = c.pending_context, c.title
             if st.workdir:
                 Path(st.workdir).mkdir(parents=True, exist_ok=True, mode=0o700)
 
-            # Orchestrátor sám sebe nedeleguje (rovnaký model Claude ako on).
+            # Orchestrátor sám sebe nedeleguje (rovnaký model Claude ako on). Pri relácii
+            # Claude Code model nepoznáme – GUESS: je to hlavný model z nastavení.
+            own = cfg.claude_model if bound else model
             excluded = set(cfg.routing_excluded_agents)
             executors = [
                 a for a in self.orch.agents.infos()
-                if a.name not in excluded and not (a.kind.startswith("claude") and a.model == model)
+                if a.name not in excluded and not (a.kind.startswith("claude") and a.model == own)
             ]  # fmt: skip
-            router = self.router_fn(cfg, executors)
             delegate_on = cfg.routing_delegate and bool(executors)
-            prompt = turn_prompt(text, executors, cfg.routing_rules, delegate_on, cfg.routing_max_tasks, pending)
+            if bound:
+                def on_start(job: dict, node: str = ref.node) -> None:
+                    self.live[cid] = (node, str(job.get("key") or job.get("session_id") or ""))
+
+                router: Router = SessionRouter(self.runner, ref, on_start)
+                prompt = session_turn_prompt(text, executors, cfg.routing_rules, delegate_on, cfg.routing_max_tasks, pending)
+                orch_agent, model_label = "claude-code", None
+            else:
+                router = self.router_fn(cfg, executors)
+                prompt = turn_prompt(text, executors, cfg.routing_rules, delegate_on, cfg.routing_max_tasks, pending)
+                orch_agent = claude_agent_name(model, model == cfg.claude_model) if router.ai else "orchestrátor"
+                model_label = model if router.ai else None
 
             res = await router.decide(st, prompt)
-            self._save_session(cid, res, clear_pending=True)
+            self._save_session(cid, res, clear_pending=True, bound=bound, cwd=ref.cwd if ref else None)
             st.session_id, st.ready = res.session_id, res.ready
             d = res.decision
             names = {a.name for a in executors}
             tasks = [t for t in d.tasks if t.agent in names][: cfg.routing_max_tasks] if delegate_on else []
             unknown = [t.agent for t in d.tasks if t.agent not in names]
             route = "delegate" if d.route == "delegate" and tasks else "self"
-            orch_agent = claude_agent_name(model, model == cfg.claude_model) if router.ai else "orchestrátor"
 
-            source = {"type": "conversation", "conversation_id": cid, "conversation_title": title, "message_id": msg_id}
-            task_id = self.orch.create_record_task(
-                text.splitlines()[0][:120] or title, text, source, f"conversation:{router.label}", res.usage
-            )
+            # Záznam v Úlohách: pri relácii Claude Code zapisuje každé pokračovanie session_tasks,
+            # takže samostatná úloha ťahu vzniká len pre delegované tásky.
+            if route == "delegate" or not bound:
+                source = {"type": "conversation", "conversation_id": cid, "conversation_title": title, "message_id": msg_id}
+                task_id = self.orch.create_record_task(
+                    text.splitlines()[0][:120] or title, text, source, f"conversation:{router.label}", res.usage
+                )
             self._add_msg(
                 cid, "route", d.reason,
-                {"route": route, "requested": d.route, "router": router.label, "model": model if router.ai else None,
-                 "usage": res.usage, "task_id": task_id, "unknown_agents": unknown,
+                {"route": route, "requested": d.route, "router": router.label, "model": model_label,
+                 "usage": res.usage, "task_id": task_id, "unknown_agents": unknown, "tools": res.tools or [],
+                 "denials": res.denials or [],
                  "tasks": [{"agent": t.agent, "title": t.title, "why": t.why} for t in tasks]},
             )  # fmt: skip
 
             if route == "self":
-                answer = d.answer.strip() or "(Orchestrátor nevrátil odpoveď.)"
-                self._add_msg(cid, "assistant", answer, {"by": orch_agent, "model": model, "task_id": task_id})
-                self.orch.finish_record_task(task_id, True, f"Konverzácia „{title}“ · odpovedal orchestrátor ({model})")
+                answer = d.answer.strip() or (
+                    f"(Orchestrátor chcel prácu zadať vykonávateľovi, ktorý nie je k dispozícii: {', '.join(unknown)}. "
+                    "Skús správu poslať znova alebo uprav pravidlá smerovania.)" if unknown else "(Orchestrátor nevrátil odpoveď.)"
+                )
+                self._add_msg(cid, "assistant", answer, {"by": orch_agent, "model": model_label, "task_id": task_id})
+                if task_id:
+                    self.orch.finish_record_task(task_id, True, f"Konverzácia „{title}“ · odpovedal orchestrátor ({model})")
                 return
 
             results = await self.orch.run_delegations(task_id, tasks, "Delegované tásky", d.reason)
@@ -477,19 +654,21 @@ class ConversationManager:
             )  # fmt: skip
             agents_used = ", ".join(dict.fromkeys(r["agent"] for r in results))
             if cfg.routing_summarize and router.ai:
-                fp = fold_prompt(results)
+                fp = session_fold_prompt(results) if bound else fold_prompt(results)
                 try:
                     fres = await router.fold(st, fp)
-                except ClaudeCLIError as e:
-                    self.orch.add_record_step(task_id, "Zhrnutie orchestrátorom", orch_agent, model, "Zhrnutie výsledkov",
-                                              None, None, str(e))  # fmt: skip
+                except Exception as e:
+                    self.orch.add_record_step(task_id, "Zhrnutie orchestrátorom", orch_agent, model_label,
+                                              "Zhrnutie výsledkov", None, None, str(e) or type(e).__name__)  # fmt: skip
                     raise
-                self._save_session(cid, fres)
-                self.orch.add_record_step(task_id, "Zhrnutie orchestrátorom", orch_agent, model,
-                                          "Skontrolovať výsledky delegovaných táskov a odpovedať používateľovi.",
-                                          fres.text, fres.usage)  # fmt: skip
+                self._save_session(cid, fres, bound=bound)
+                if not bound:  # pokračovanie relácie má vlastný záznam v Úlohách
+                    self.orch.add_record_step(task_id, "Zhrnutie orchestrátorom", orch_agent, model,
+                                              "Skontrolovať výsledky delegovaných táskov a odpovedať používateľovi.",
+                                              fres.text, fres.usage)  # fmt: skip
                 self._add_msg(cid, "assistant", fres.text or "(prázdna odpoveď)",
-                              {"by": orch_agent, "model": model, "task_id": task_id, "summarized": True})  # fmt: skip
+                              {"by": orch_agent, "model": model_label, "task_id": task_id, "summarized": True,
+                               "tools": fres.tools or [], "denials": fres.denials or []})  # fmt: skip
             else:
                 body = "\n\n".join((r.get("result") or f"({r['title']}: {r.get('error') or 'zlyhalo'})").strip() for r in results)
                 self._add_msg(cid, "assistant", body, {"by": agents_used, "task_id": task_id, "summarized": False})
@@ -513,6 +692,7 @@ class ConversationManager:
             if task_id:
                 self.orch.finish_record_task(task_id, False, error=msg[:2000])
         finally:
+            self.live.pop(cid, None)
             with self.sessions() as s:
                 c = s.get(Conversation, cid)
                 if c is not None:
@@ -521,10 +701,18 @@ class ConversationManager:
 
     # --- pomocné -----------------------------------------------------------
 
-    def _save_session(self, cid: str, res: RouterResult, clear_pending: bool = False) -> None:
+    def _save_session(
+        self, cid: str, res: RouterResult, clear_pending: bool = False, bound: bool = False, cwd: str | None = None
+    ) -> None:
         with self.sessions() as s:
             c = s.get(Conversation, cid)
-            if res.session_id and res.ready:
+            if cwd and not c.cc_cwd:
+                c.cc_cwd = cwd
+            if bound:
+                # Claude Code môže pri pokračovaní (alebo pri novej relácii) prideliť nové ID.
+                if res.session_id:
+                    c.cc_session_id = res.session_id
+            elif res.session_id and res.ready:
                 c.orch_session_id, c.orch_session_ready = res.session_id, True
             if clear_pending:
                 c.pending_context = None
@@ -584,6 +772,9 @@ class ConversationManager:
             "last_message_at": t(c.last_message_at),
             "session_id": c.orch_session_id if c.orch_session_ready else None,
             "workdir": c.workdir,
+            # naviazaná relácia Claude Code (None = samostatná konverzácia)
+            "cc": {"node": c.cc_node, "session_id": c.cc_session_id, "cwd": c.cc_cwd,
+                   "permission_mode": c.permission_mode or "default"} if c.cc_node else None,
             "pending_context": bool(c.pending_context),
         }
 
