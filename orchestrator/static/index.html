@@ -183,19 +183,16 @@ async function loadInfo() {
     `Plánovač: ${i.planner} · Agenti: ${i.agents.join(", ")} · Uzly: ${nodes.map(n => `${n.hostname} (${n.role})`).join(", ")}`;
 }
 
-// Jednoduché smerovanie podľa #: #/ = úlohy, #/relacie = relácie Claude Code, #/nastavenia = nastavenia.
+// Jednoduché smerovanie podľa #: #/ = úlohy, #/statistiky, #/relacie = relácie Claude Code, #/nastavenia.
+const ROUTES = { "#/nastavenia": "settings", "#/statistiky": "stats", "#/relacie": "sessions" };
 function route() {
-  const view = location.hash.startsWith("#/nastavenia") ? "settings" : location.hash.startsWith("#/statistiky") ? "stats" : "tasks";
-  document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
-  for (const v of ["tasks", "stats", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
-  if (view === "settings") Settings.show(document.getElementById("view-settings"));
-  else if (view === "stats") Stats.show(document.getElementById("view-stats"));
   const h = location.hash;
-  const view = h.startsWith("#/nastavenia") ? "settings" : h.startsWith("#/relacie") ? "sessions" : "tasks";
+  const view = Object.entries(ROUTES).find(([p]) => h.startsWith(p))?.[1] || "tasks";
   document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
-  for (const v of ["tasks", "sessions", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
+  for (const v of ["tasks", "stats", "sessions", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
   if (view !== "sessions") Sessions.stop();
   if (view === "settings") Settings.show(document.getElementById("view-settings"));
+  else if (view === "stats") Stats.show(document.getElementById("view-stats"));
   else if (view === "sessions") Sessions.show(document.getElementById("view-sessions"));
   else loadInfo().catch(() => {});
 }

@@ -123,7 +123,12 @@ def create_app(
             got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
             if not secrets.compare_digest(got.encode(), token.encode()):
                 return JSONResponse({"detail": "Chýba alebo nesedí prístupový token"}, status_code=401)
-        return await call_next(request)
+        resp = await call_next(request)
+        # Stránka a jej skripty sa po nasadení novej verzie musia načítať nanovo
+        # (prehliadač ich smie mať v cache, ale pred použitím sa opýta servera).
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:

@@ -148,3 +148,12 @@ async def test_missing_cli_binary(monkeypatch):
 
     with pytest.raises(ClaudeCLIError):
         await run_claude_cli("x", system="s", model="m")
+
+
+def test_page_not_cached_and_single_router(tmp_path):
+    app = create_app(planner=StaticPlanner(), agents=AgentRegistry([MockAgent("m", 0)]), db_url=f"sqlite:///{tmp_path}/a.db")
+    with TestClient(app) as c:
+        r = c.get("/")
+        assert r.headers["cache-control"] == "no-cache"
+        assert r.text.count("function route(") == 1 and r.text.count("const view") == 1
+        assert c.get("/static/settings.js").headers["cache-control"] == "no-cache"
