@@ -86,6 +86,8 @@ class Node(_Common, Base):
     runtimes: Mapped[dict | None] = mapped_column(JSON, default=None)  # napr. {"ollama": {"url":..., "models": [...]}}
     agent_version: Mapped[str | None] = mapped_column(String(32), default=None)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    # SHA-256 tokenu Node agenta (samotný token server neukladá); None = agent nie je spárovaný
+    token_hash: Mapped[str | None] = mapped_column(String(64), default=None, index=True)
 
 
 class Task(_Common, Base):

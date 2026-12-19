@@ -153,6 +153,7 @@ class Job:
     prompt: str
     permission_mode: str
     cwd: str
+    kind: str = "resume"  # resume | new (nová relácia v zvolenom priečinku)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: str = "running"  # running | done | error | stopped
     started_at: float = field(default_factory=time.time)
@@ -167,9 +168,16 @@ class Job:
     proc: asyncio.subprocess.Process | None = None
     task: asyncio.Task | None = None
 
+    @property
+    def key(self) -> str:
+        """Kľúč v ResumeManager.jobs: ID relácie, pri novej relácii ``new-<id úlohy>``."""
+        return self.session_id if self.kind == "resume" else f"new-{self.id}"
+
     def as_dict(self) -> dict:
         return {
             "id": self.id,
+            "key": self.key,
+            "kind": self.kind,
             "session_id": self.session_id,
             "prompt": _cut(self.prompt, HISTORY_TEXT),
             "permission_mode": self.permission_mode,
@@ -189,7 +197,9 @@ class Job:
     def feed(self, ev: dict) -> None:
         t = ev.get("type")
         msg = ev.get("message")
-        if t == "assistant" and isinstance(msg, dict) and not ev.get("parent_tool_use_id"):
+        if t == "system" and ev.get("subtype") == "init" and isinstance(ev.get("session_id"), str):
+            self.result_session_id = ev["session_id"]
+        elif t == "assistant" and isinstance(msg, dict) and not ev.get("parent_tool_use_id"):
             content = msg.get("content")
             for b in content if isinstance(content, list) else []:
                 if not isinstance(b, dict):
@@ -202,7 +212,7 @@ class Job:
             self.result = ev.get("result") if isinstance(ev.get("result"), str) else None
             self.cost_usd = ev.get("total_cost_usd")
             self.usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else None
-            self.result_session_id = ev.get("session_id")
+            self.result_session_id = ev.get("session_id") or self.result_session_id
             for p in ev.get("permission_denials") or []:
                 if isinstance(p, dict):
                     self.permission_denials.append(_tool_summary(str(p.get("tool_name") or "?"), p.get("tool_input")))
@@ -210,13 +220,35 @@ class Job:
                 self.error = str(self.result or ev.get("subtype") or "neznáma chyba")[:2000]
 
 
-def build_cmd(sid: str, permission_mode: str) -> list[str]:
+def build_cmd(sid: str | None, permission_mode: str) -> list[str]:
+    """``sid`` None = nová relácia v priečinku procesu."""
     return [
         claude_bin(), "-p",
-        "--resume", sid,
+        *(["--resume", sid] if sid else []),
         "--output-format", "stream-json", "--verbose",
         "--permission-mode", permission_mode,
     ]  # fmt: skip
+
+
+def _within(path: Path, roots: list[Path]) -> bool:
+    return any(path == r or path.is_relative_to(r) for r in roots)
+
+
+MAX_NEW_JOBS = 20  # koľko dokončených nových relácií si pamätať
+
+
+def annotate_sessions(data: dict, resumer: "ResumeManager") -> dict:
+    """Doplní do zoznamu relácií stav pokračovaní a či sa dá pokračovať (server aj Node agent)."""
+    can = enabled()
+    data["resume_enabled"] = can
+    for s in data.get("sessions", []):
+        job = resumer.get(s["id"])
+        s["resume_status"] = job.status if job else None
+        busy = resumer.busy(s["id"])
+        if busy:
+            s["state"] = "active"
+        s["resumable"] = can and not busy and not s["process_running"] and s["state"] == "idle"
+    return data
 
 
 class ResumeManager:
@@ -236,7 +268,8 @@ class ResumeManager:
         j = self.jobs.get(sid)
         return bool(j and (j.status == "running" or j.proc is not None))
 
-    def start(self, sid: str, prompt: str, permission_mode: str = "default") -> Job:
+    @staticmethod
+    def _check(prompt: str, permission_mode: str) -> str:
         if not enabled():
             raise ResumeError(403, "Pokračovanie relácií z webu je vypnuté (ORCH_CLAUDE_RESUME=0)")
         prompt = (prompt or "").strip()
@@ -246,6 +279,33 @@ class ResumeManager:
             raise ResumeError(400, "Zadanie je príliš dlhé")
         if permission_mode not in PERMISSION_MODES:
             raise ResumeError(400, "Nepovolený režim povolení")
+        return prompt
+
+    def start_new(self, cwd: str, prompt: str, permission_mode: str, roots: list[Path]) -> Job:
+        """Nová relácia ``claude -p`` v priečinku ``cwd``, ktorý musí ležať v ``roots``."""
+        prompt = self._check(prompt, permission_mode)
+        if not roots:
+            raise ResumeError(403, "Nové relácie nie sú povolené (žiadne povolené priečinky)")
+        try:
+            path = Path(cwd).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise ResumeError(404, f"Priečinok neexistuje: {cwd}") from e
+        if not path.is_dir():
+            raise ResumeError(404, f"Nie je to priečinok: {cwd}")
+        if not _within(path, [r.expanduser().resolve() for r in roots]):
+            raise ResumeError(403, "Priečinok nie je medzi povolenými priečinkami tohto počítača")
+        if len(self.running()) >= MAX_JOBS:
+            raise ResumeError(429, f"Naraz môžu bežať najviac {MAX_JOBS} úlohy")
+        job = Job(session_id="", prompt=prompt, permission_mode=permission_mode, cwd=str(path), kind="new")
+        done = [j for j in self.new_jobs() if j.status != "running" and j.proc is None]
+        for old in sorted(done, key=lambda j: j.started_at)[: max(0, len(done) - MAX_NEW_JOBS + 1)]:
+            self.jobs.pop(old.key, None)
+        self.jobs[job.key] = job
+        job.task = asyncio.create_task(self._run(job))
+        return job
+
+    def start(self, sid: str, prompt: str, permission_mode: str = "default") -> Job:
+        prompt = self._check(prompt, permission_mode)
         path = session_file(sid, self._root)
         if path is None:
             raise ResumeError(404, "Relácia sa nenašla")
@@ -263,6 +323,9 @@ class ResumeManager:
         job.task = asyncio.create_task(self._run(job))
         return job
 
+    def new_jobs(self) -> list[Job]:
+        return [j for j in self.jobs.values() if j.kind == "new"]
+
     async def stop(self, sid: str) -> Job:
         job = self.jobs.get(sid)
         if not job or job.status != "running":
@@ -275,7 +338,7 @@ class ResumeManager:
     async def _run(self, job: Job) -> None:
         try:
             job.proc = await asyncio.create_subprocess_exec(
-                *build_cmd(job.session_id, job.permission_mode),
+                *build_cmd(job.session_id or None, job.permission_mode),
                 cwd=job.cwd,
                 env=cli_env(),
                 stdin=asyncio.subprocess.PIPE,

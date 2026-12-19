@@ -1,6 +1,7 @@
-// Stránka Relácie: prehľad relácií Claude Code na serveri a pokračovanie v neaktívnych.
-// Dáta číta server z lokálnych súborov ~/.claude/projects; nič neodchádza mimo LAN.
-// Pokračovanie spúšťa na serveri `claude -p --resume <id>` v priečinku relácie.
+// Stránka Relácie: prehľad relácií Claude Code na serveri alebo na inom počítači s Node
+// agentom a pokračovanie v neaktívnych. Dáta sa čítajú z lokálnych súborov ~/.claude/projects
+// daného počítača; nič neodchádza mimo LAN. Pokračovanie spúšťa na tom počítači
+// `claude -p --resume <id>` v priečinku relácie, nová relácia `claude -p` v povolenom priečinku.
 // Používa api(), esc(), fmtTime() a fmtDuration() z index.html.
 const Sessions = (() => {
   let root = null;
@@ -12,6 +13,13 @@ const Sessions = (() => {
   const drafts = new Map();       // id -> rozpísané zadanie
   const modes = new Map();        // id -> režim povolení
   let last = null;                // posledné dáta zoznamu
+  const NODE_KEY = "orch-sess-node";
+  let node = localStorage.getItem(NODE_KEY) || "";   // "" = server, inak id uzla
+  let nodeList = [];              // spárované počítače (GET /api/nodes)
+  let runs = [];                  // nové relácie na uzle
+  let runDraft = { cwd: "", prompt: "", mode: "default" };
+  const base = () => node ? `/api/nodes/${encodeURIComponent(node)}` : "/api";
+  const where = () => node ? "na počítači" : "na serveri";
 
   const STATE = {
     active: ["pracuje", "good", "Claude Code práve pracuje (stav z registra procesov)"],
@@ -90,7 +98,7 @@ const Sessions = (() => {
           </select></label>
         <button type="submit" class="primary">Pokračovať</button>
       </div>
-      <p class="muted small">Spustí na serveri <code>claude -p --resume</code> v priečinku <code>${esc(s.project_dir || "?")}</code>.
+      <p class="muted small">Spustí ${where()} <code>claude -p --resume</code> v priečinku <code>${esc(s.project_dir || "?")}</code>.
         Nástroje, ktoré nemáš povolené v nastaveniach Claude Code, sa odmietnu (nikto sa nemá koho opýtať).</p>
     </form>`;
   }
@@ -121,26 +129,80 @@ const Sessions = (() => {
       </tr>${details}`;
   }
 
+  function nodePicker() {
+    if (!nodeList.length) return "";
+    const chip = (id, label, extra = "") => `<label class="chk"><input type="radio" name="sess-node" value="${esc(id)}" ${node === id ? "checked" : ""}> ${label}${extra}</label>`;
+    return `<div class="row gap sess-nodes"><span class="muted small">Počítač:</span>${chip("", "server")}
+      ${nodeList.map(n => chip(n.id, esc(n.hostname), n.live && n.live.online ? "" : ` <span class="muted small">(offline)</span>`)).join("")}</div>`;
+  }
+
+  function runJob(j) {
+    const [label, cls] = JOB[j.status] || [j.status, ""];
+    const items = j.items.map(i => i.type === "tool" ? `<div class="msg-tools muted small">${esc(i.text)}</div>` : text(i.text)).join("");
+    return `<div class="sess-job">
+      <div class="row gap"><b>${esc(j.cwd)}</b><span class="pill ${cls}">${label}</span>
+        <span class="muted small">${esc(fmtTime(new Date(j.started_at * 1000).toISOString()))}</span>
+        ${j.status === "running" ? `<button type="button" data-stop-run="${esc(j.key)}">Zastaviť</button>` : ""}</div>
+      <div class="msg user"><div class="msg-who">Ty</div>${text(j.prompt)}</div>
+      <div class="msg assistant"><div class="msg-who">Claude</div>${items || (j.status === "running" ? `<p class="muted small">Claude pracuje…</p>` : "")}</div>
+      ${j.permission_denials.length ? `<p class="note warn small">Odmietnuté nástroje:<br>${j.permission_denials.map(esc).join("<br>")}</p>` : ""}
+      ${j.error ? `<p class="note err small">${esc(j.error)}</p>` : ""}
+      ${j.result_session_id ? `<p class="muted small">Relácia <code>${esc(j.result_session_id)}</code> – nájdeš ju v zozname nižšie a môžeš v nej pokračovať.</p>` : ""}
+    </div>`;
+  }
+
+  function newRunPanel(d) {
+    const n = d.node || {};
+    const dirs = n.workdirs || [];
+    const known = [...new Set(d.sessions.map(s => s.project_dir).filter(Boolean))];
+    const form = !dirs.length
+      ? `<p class="muted small">Nové relácie sú na tomto počítači vypnuté (<code>ORCH_NODE_WORKDIRS=-</code>).</p>`
+      : `<form class="sess-new">
+          <label class="small">Priečinok <input name="cwd" list="sess-dirs" required value="${esc(runDraft.cwd || dirs[0])}" spellcheck="false"></label>
+          <datalist id="sess-dirs">${[...dirs, ...known].map(x => `<option value="${esc(x)}">`).join("")}</datalist>
+          <textarea name="prompt" rows="3" placeholder="Zadanie pre novú reláciu Claude Code…" required>${esc(runDraft.prompt)}</textarea>
+          <div class="row gap">
+            <label class="small">Povolenia
+              <select name="mode">
+                <option value="default" ${runDraft.mode === "default" ? "selected" : ""}>podľa nastavení Claude Code</option>
+                <option value="acceptEdits" ${runDraft.mode === "acceptEdits" ? "selected" : ""}>aj úpravy súborov bez pýtania</option>
+              </select></label>
+            <button type="submit" class="primary" ${n.online ? "" : "disabled"}>Spustiť</button>
+          </div>
+          <p class="muted small">Spustí na ${esc(n.hostname || "počítači")} <code>claude -p</code> v zvolenom priečinku. Povolené sú len priečinky
+            ${dirs.map(x => `<code>${esc(x)}</code>`).join(", ")} a ich podpriečinky.</p>
+        </form>`;
+    return `<div class="panel"><h2>Nová relácia na ${esc(n.hostname || "počítači")}</h2>${form}${runs.map(runJob).join("")}</div>`;
+  }
+
   function render(d) {
     last = d;
     // nepremazávať formulár, do ktorého práve píšeš
     const a = document.activeElement;
-    if (a && root.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT")) return;
+    if (a && root.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.tagName === "INPUT" && a.type === "text")) return;
+    const head = nodePicker();
+    const host = node ? (d.node && d.node.hostname) || "počítači" : "serveri";
+    if (node && d.offline) {
+      root.innerHTML = `${head}<div class="panel"><h2>Relácie Claude Code na ${esc(host)}</h2>
+        <p class="muted">Node agent sa na tomto počítači zatiaľ neozval. Skontroluj, či beží (Nastavenia &gt; Počítače v LAN).</p></div>`;
+      return;
+    }
     if (d.disabled) {
-      root.innerHTML = `<p class="muted">Prehľad relácií je vypnutý (<code>ORCH_CLAUDE_SESSIONS=0</code>).</p>`;
+      root.innerHTML = `${head}<p class="muted">Prehľad relácií je vypnutý (<code>ORCH_CLAUDE_SESSIONS=0</code>).</p>`;
       return;
     }
     if (!d.available) {
-      root.innerHTML = `<p class="muted">Priečinok <code>${esc(d.root)}</code> na serveri neexistuje. Claude Code tu ešte nebežal,
-        alebo nastav <code>ORCH_CLAUDE_PROJECTS_DIR</code> v <code>.env</code>.</p>`;
+      root.innerHTML = `${head}<p class="muted">Priečinok <code>${esc(d.root)}</code> ${where()} neexistuje. Claude Code tu ešte nebežal,
+        alebo nastav <code>ORCH_CLAUDE_PROJECTS_DIR</code>.</p>${node ? newRunPanel(d) : ""}`;
       return;
     }
     const list = filter === "active" ? d.sessions.filter(s => s.state !== "idle") : d.sessions;
     const nActive = d.sessions.filter(s => s.state === "active").length;
-    root.innerHTML = `<div class="panel">
-      <h2>Relácie Claude Code na serveri
-        <span class="pill ${nActive ? "good" : ""}">${nActive} pracuje</span></h2>
-      <p class="muted small">Čítané len na serveri z <code>${esc(d.root)}</code> · zobrazených ${d.sessions.length} z ${d.total} ·
+    const offline = node && d.node && !d.node.online;
+    root.innerHTML = `${head}${node ? newRunPanel(d) : ""}<div class="panel">
+      <h2>Relácie Claude Code na ${esc(host)}
+        <span class="pill ${nActive ? "good" : ""}">${nActive} pracuje</span>${offline ? ` <span class="pill bad">offline</span>` : ""}</h2>
+      <p class="muted small">Čítané len ${where()} z <code>${esc(d.root)}</code> · zobrazených ${d.sessions.length} z ${d.total} ·
         „pracuje“ = Claude Code hlási, že práve pracuje (bez registra: zápis za posledných ${Math.round(d.active_seconds / 60 * 10) / 10} min). Kliknutím na riadok zobrazíš detail.</p>
       <div class="row gap">
         <label class="chk"><input type="radio" name="sess-filter" value="all" ${filter === "all" ? "checked" : ""}> všetky</label>
@@ -153,14 +215,14 @@ const Sessions = (() => {
 
   async function loadHistory(id) {
     try {
-      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/history?limit=40`);
+      const r = await api(`${base()}/claude-sessions/${encodeURIComponent(id)}/history?limit=40`);
       const d = await r.json();
       hist.set(id, r.ok ? d : { error: d.detail || `HTTP ${r.status}` });
     } catch (e) { hist.set(id, { error: e.message }); }
   }
   async function loadJob(id) {
     try {
-      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/resume`);
+      const r = await api(`${base()}/claude-sessions/${encodeURIComponent(id)}/resume`);
       if (!r.ok) return;
       const { job } = await r.json();
       const prev = jobs.get(id);
@@ -173,9 +235,12 @@ const Sessions = (() => {
   async function refresh() {
     if (!root || root.hidden) return stop();
     try {
-      const r = await api("/api/claude-sessions?limit=100");
+      nodeList = await api("/api/nodes").then(x => x.ok ? x.json() : []).then(l => l.filter(n => n.paired)).catch(() => nodeList);
+      if (node && !nodeList.some(n => n.id === node)) { node = ""; localStorage.removeItem(NODE_KEY); }
+      const r = await api(`${base()}/claude-sessions?limit=100`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = await r.json();
+      if (node) runs = await api(`${base()}/runs`).then(x => x.ok ? x.json() : { jobs: runs }).then(x => x.jobs).catch(() => runs);
       await Promise.all([...open].map(id => {
         const s = d.sessions.find(x => x.id === id);
         const need = [];
@@ -193,7 +258,7 @@ const Sessions = (() => {
   function schedule() {
     clearTimeout(timer);
     if (!root || root.hidden) return;
-    const fast = [...jobs.values()].some(j => j.status === "running");
+    const fast = [...jobs.values(), ...(node ? runs : [])].some(j => j.status === "running");
     timer = setTimeout(refresh, fast ? 1500 : 5000);
   }
   function stop() { clearTimeout(timer); timer = null; }
@@ -205,7 +270,7 @@ const Sessions = (() => {
     const btn = form.querySelector("button[type=submit]");
     btn.disabled = true;
     try {
-      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/resume`, {
+      const r = await api(`${base()}/claude-sessions/${encodeURIComponent(id)}/resume`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt, permission_mode: form.mode.value }),
       });
@@ -213,6 +278,21 @@ const Sessions = (() => {
       if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return; }
       jobs.set(id, d);
       drafts.delete(id);
+      document.activeElement && document.activeElement.blur();
+    } catch (e) { alertBox(form, e.message); btn.disabled = false; return; }
+    refresh();
+  }
+  async function submitRun(form) {
+    const body = { cwd: form.cwd.value.trim(), prompt: form.prompt.value.trim(), permission_mode: form.mode.value };
+    if (!body.cwd || !body.prompt) return;
+    const btn = form.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try {
+      const r = await api(`${base()}/runs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return; }
+      runs = [d, ...runs.filter(j => j.key !== d.key)];
+      runDraft = { cwd: body.cwd, prompt: "", mode: body.permission_mode };
       document.activeElement && document.activeElement.blur();
     } catch (e) { alertBox(form, e.message); btn.disabled = false; return; }
     refresh();
@@ -230,7 +310,13 @@ const Sessions = (() => {
         const stopBtn = e.target.closest("button[data-stop]");
         if (stopBtn) {
           stopBtn.disabled = true;
-          await api(`/api/claude-sessions/${encodeURIComponent(stopBtn.dataset.stop)}/resume/stop`, { method: "POST" }).catch(() => {});
+          await api(`${base()}/claude-sessions/${encodeURIComponent(stopBtn.dataset.stop)}/resume/stop`, { method: "POST" }).catch(() => {});
+          return refresh();
+        }
+        const stopRun = e.target.closest("button[data-stop-run]");
+        if (stopRun) {
+          stopRun.disabled = true;
+          await api(`${base()}/runs/${encodeURIComponent(stopRun.dataset.stopRun)}/stop`, { method: "POST" }).catch(() => {});
           return refresh();
         }
         const tr = e.target.closest("tr.sess");
@@ -243,20 +329,32 @@ const Sessions = (() => {
       el.addEventListener("submit", e => {
         const form = e.target.closest("form.sess-resume");
         if (form) { e.preventDefault(); submit(form); }
+        const nf = e.target.closest("form.sess-new");
+        if (nf) { e.preventDefault(); submitRun(nf); }
       });
       el.addEventListener("input", e => {
         const form = e.target.closest("form.sess-resume");
         if (form && e.target.name === "prompt") drafts.set(form.dataset.id, e.target.value);
+        const nf = e.target.closest("form.sess-new");
+        if (nf && e.target.name in runDraft) runDraft[e.target.name] = e.target.value;
       });
       el.addEventListener("change", e => {
         if (e.target.name === "sess-filter") { filter = e.target.value; refresh(); }
+        if (e.target.name === "sess-node") {
+          node = e.target.value;
+          node ? localStorage.setItem(NODE_KEY, node) : localStorage.removeItem(NODE_KEY);
+          open.clear(); hist.clear(); jobs.clear(); runs = [];
+          return refresh();
+        }
+        const nf = e.target.closest("form.sess-new");
+        if (nf && e.target.name === "mode") runDraft.mode = e.target.value;
         const form = e.target.closest("form.sess-resume");
         if (form && e.target.name === "mode") modes.set(form.dataset.id, e.target.value);
       });
       // po opustení poľa doplň obnovenie, ktoré sa kvôli písaniu preskočilo
       el.addEventListener("focusout", () => setTimeout(() => {
         const a = document.activeElement;
-        if (last && !(a && el.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT"))) render(last);
+        if (last && !(a && el.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.tagName === "INPUT" && a.type === "text"))) render(last);
       }, 0));
     }
     stop();

@@ -13,22 +13,22 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from . import cli_tools, stats
-from . import claude_resume, claude_sessions, cli_tools
+from . import claude_resume, claude_sessions, cli_tools, node_hub
 from . import settings as cfgmod
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
 from .config import api_token, env_flag
 from .db import default_db_url, init_db, make_engine
 from .engine import Orchestrator
-from .models import Node, RunEvent, Task
+from .models import Node, RunEvent, Task, now
 from .nodes import upsert_node
 from .planner import ClaudeCLIPlanner, ClaudePlanner, Planner, StaticPlanner
-from .schemas import NodeHeartbeat, NodeOut, TaskCreate, TaskOut
+from .schemas import NodeEnroll, NodeHeartbeat, NodeOut, TaskCreate, TaskOut
 
 STATIC = Path(__file__).parent / "static"
 log = logging.getLogger("orchestrator")
@@ -41,6 +41,10 @@ class SecretIn(BaseModel):
 class ResumeIn(BaseModel):
     prompt: str
     permission_mode: str = "default"
+
+
+class NodeRunIn(ResumeIn):
+    cwd: str
 
 
 def _protect_sqlite_file(url: str) -> None:
@@ -104,6 +108,15 @@ def create_app(
         await asyncio.to_thread(orch.reconfigure, pl, reg, cfg.max_parallel, cfg.max_attempts)
 
     resumer = claude_resume.ResumeManager()
+    hub = node_hub.NodeHub()
+
+    def node_for_token(raw: str) -> str | None:
+        if not raw:
+            return None
+        h = node_hub.hash_token(raw)
+        with sessions() as s:
+            node = s.scalar(select(Node).where(Node.token_hash == h))
+            return node.id if node else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -122,12 +135,22 @@ def create_app(
         openapi_url="/openapi.json" if docs else None,
     )
     app.state.orch = orch
+    app.state.nodes = hub
 
     @app.middleware("http")
     async def require_token(request: Request, call_next):
         # Ak je nastavený ORCH_API_TOKEN, každé /api/* volanie musí poslať
         # `Authorization: Bearer <token>`. Stránka "/" sama žiadne dáta neobsahuje.
-        if token and request.url.path.startswith("/api/"):
+        path = request.url.path
+        if path.startswith("/api/agent/"):
+            # Node agent sa preukazuje vlastným tokenom uzla, nie tokenom webu.
+            got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            node_id = await asyncio.to_thread(node_for_token, got)
+            if not node_id:
+                return JSONResponse({"detail": "Neplatný token uzla"}, status_code=401)
+            request.state.node_id = node_id
+            return await call_next(request)
+        if token and path.startswith("/api/"):
             got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
             if not secrets.compare_digest(got.encode(), token.encode()):
                 return JSONResponse({"detail": "Chýba alebo nesedí prístupový token"}, status_code=401)
@@ -305,16 +328,7 @@ def create_app(
             return {"available": False, "disabled": True, "sessions": [], "total": 0}
         limit = max(1, min(limit, 500))
         data = await asyncio.to_thread(session_index.list, limit)
-        can = claude_resume.enabled()
-        data["resume_enabled"] = can
-        for s in data["sessions"]:
-            job = resumer.get(s["id"])
-            s["resume_status"] = job.status if job else None
-            busy = resumer.busy(s["id"])
-            if busy:
-                s["state"] = "active"
-            s["resumable"] = can and not busy and not s["process_running"] and s["state"] == "idle"
-        return data
+        return claude_resume.annotate_sessions(data, resumer)
 
     def _resume_err(e: claude_resume.ResumeError) -> HTTPException:
         return HTTPException(e.status, str(e))
@@ -349,19 +363,169 @@ def create_app(
         except claude_resume.ResumeError as e:
             raise _resume_err(e) from e
 
+    # --- Uzly a Node agenti ------------------------------------------------
+
+    def node_out(n: Node) -> dict:
+        out = NodeOut.model_validate(n).model_dump(mode="json")
+        out["paired"] = n.token_hash is not None
+        out["live"] = hub.public(n.id)
+        return out
+
     @app.get("/api/nodes")
-    async def list_nodes() -> list[NodeOut]:
+    async def list_nodes() -> list[dict]:
         with sessions() as s:
-            return [NodeOut.model_validate(n) for n in s.scalars(select(Node).order_by(Node.hostname))]
+            return [node_out(n) for n in s.scalars(select(Node).order_by(Node.hostname))]
 
     @app.post("/api/nodes/heartbeat")
     async def node_heartbeat(hb: NodeHeartbeat) -> NodeOut:
-        # GUESS: zatiaľ bez párovania a tokenov (ADR 0001, etapa 2).
+        # Staršie ručné hlásenie uzla (bez Node agenta), chránené tokenom webu.
         with sessions() as s:
             node = upsert_node(s, hb)
             s.commit()
             orch.node_ids[node.hostname] = node.id
             return NodeOut.model_validate(node)
+
+    @app.post("/api/nodes/enroll", status_code=201)
+    async def node_enroll(body: NodeEnroll) -> dict:
+        """Vytvorí (alebo obnoví) token Node agenta pre počítač. Token sa ukáže len raz."""
+        tok = node_hub.new_token()
+        with sessions() as s:
+            node = s.scalar(select(Node).where(Node.hostname == body.hostname))
+            if node is None:
+                node = Node(hostname=body.hostname, os="unknown", role="worker")
+                s.add(node)
+            if node.role == "server":
+                raise HTTPException(409, "Server nepotrebuje Node agenta")
+            node.token_hash = node_hub.hash_token(tok)
+            s.commit()
+            hub.forget(node.id)  # starý agent sa so starým tokenom už neprihlási
+            orch.node_ids[node.hostname] = node.id
+            return {"node": node_out(node), "token": tok}
+
+    @app.delete("/api/nodes/{node_id}/token")
+    async def node_unpair(node_id: str) -> dict:
+        with sessions() as s:
+            node = s.get(Node, node_id)
+            if not node:
+                raise HTTPException(404, "Uzol neexistuje")
+            node.token_hash = None
+            s.commit()
+            hub.forget(node_id)
+            return node_out(node)
+
+    # Inštalátor a balík agenta: verejný kód z repa, bez tajomstiev (token zadáva používateľ).
+    @app.get("/node/install.sh", include_in_schema=False)
+    async def node_install_script() -> PlainTextResponse:
+        return PlainTextResponse(node_hub.install_script(), media_type="text/x-shellscript")
+
+    @app.get("/node/agent.tar.gz", include_in_schema=False)
+    async def node_agent_bundle() -> Response:
+        return Response(node_hub.agent_bundle(), media_type="application/gzip")
+
+    # --- API pre Node agenta (token uzla) ---
+
+    @app.post("/api/agent/heartbeat")
+    async def agent_heartbeat(request: Request) -> dict:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "Čakám objekt")
+        node_id = request.state.node_id
+        hub.heartbeat(node_id, payload)
+        with sessions() as s:
+            node = s.get(Node, node_id)
+            if isinstance(payload.get("os"), str):
+                node.os = payload["os"][:32]
+            if isinstance(payload.get("agent_version"), str):
+                node.agent_version = payload["agent_version"][:32]
+            node.last_seen_at = now()
+            s.commit()
+            return {"node_id": node_id, "hostname": node.hostname, "interval": 10}
+
+    @app.get("/api/agent/commands")
+    async def agent_commands(request: Request, wait: float = 25) -> dict:
+        return {"commands": await hub.next_commands(request.state.node_id, wait)}
+
+    @app.post("/api/agent/commands/{cid}/result")
+    async def agent_command_result(cid: str, request: Request) -> dict:
+        return {"accepted": hub.resolve(request.state.node_id, cid, await request.json())}
+
+    @app.post("/api/agent/jobs")
+    async def agent_jobs(request: Request) -> dict:
+        body = await request.json()
+        hub.set_jobs(request.state.node_id, body.get("jobs") if isinstance(body, dict) else None)
+        return {"ok": True}
+
+    # --- Relácie a úlohy na uzle (rovnaký tvar ako /api/claude-sessions servera) ---
+
+    def _node_or_404(node_id: str) -> Node:
+        with sessions() as s:
+            node = s.get(Node, node_id)
+        if not node or node.token_hash is None:
+            raise HTTPException(404, "Počítač nemá Node agenta")
+        return node
+
+    async def _node_call(node_id: str, kind: str, args: dict, timeout: float = node_hub.CALL_TIMEOUT) -> object:
+        _node_or_404(node_id)
+        try:
+            return await hub.call(node_id, kind, args, timeout)
+        except node_hub.NodeCallError as e:
+            raise HTTPException(e.status, str(e)) from e
+
+    @app.get("/api/nodes/{node_id}/claude-sessions")
+    async def node_sessions(node_id: str) -> dict:
+        node = _node_or_404(node_id)
+        live = hub.nodes.get(node_id)
+        base = {"node": {"id": node.id, "hostname": node.hostname, **hub.public(node_id)}}
+        if not live or live.sessions is None:
+            return {**base, "available": False, "offline": True, "sessions": [], "total": 0}
+        data = {**live.sessions, **base, "sessions": [dict(x) for x in live.sessions.get("sessions", [])]}
+        for s in data["sessions"]:  # čerstvejší stav úloh, než je v poslednom heartbeate
+            job = live.jobs.get(s["id"])
+            if job:
+                s["resume_status"] = job.get("status")
+                if job.get("status") == "running":
+                    s["state"], s["resumable"] = "active", False
+            if not live.online:
+                s["resumable"] = False
+        return data
+
+    @app.get("/api/nodes/{node_id}/claude-sessions/{sid}/history")
+    async def node_session_history(node_id: str, sid: str, limit: int = 40) -> dict:
+        return await _node_call(node_id, "history", {"sid": sid, "limit": max(1, min(limit, 200))})
+
+    @app.post("/api/nodes/{node_id}/claude-sessions/{sid}/resume", status_code=202)
+    async def node_session_resume(node_id: str, sid: str, body: ResumeIn) -> dict:
+        job = await _node_call(node_id, "resume", {"sid": sid, **body.model_dump()})
+        hub.live(node_id).jobs[sid] = job
+        return job
+
+    @app.get("/api/nodes/{node_id}/claude-sessions/{sid}/resume")
+    async def node_session_resume_state(node_id: str, sid: str) -> dict:
+        _node_or_404(node_id)
+        live = hub.nodes.get(node_id)
+        return {"job": live.jobs.get(sid) if live else None}
+
+    @app.post("/api/nodes/{node_id}/claude-sessions/{sid}/resume/stop")
+    async def node_session_resume_stop(node_id: str, sid: str) -> dict:
+        return await _node_call(node_id, "stop", {"key": sid})
+
+    @app.get("/api/nodes/{node_id}/runs")
+    async def node_runs(node_id: str) -> dict:
+        _node_or_404(node_id)
+        live = hub.nodes.get(node_id)
+        jobs = [j for j in (live.jobs.values() if live else []) if j.get("kind") == "new"]
+        return {"jobs": sorted(jobs, key=lambda j: j.get("started_at") or 0, reverse=True)}
+
+    @app.post("/api/nodes/{node_id}/runs", status_code=202)
+    async def node_run(node_id: str, body: NodeRunIn) -> dict:
+        """Nová relácia Claude Code na uzle v povolenom priečinku (claude -p)."""
+        job = await _node_call(node_id, "run", body.model_dump())
+        hub.live(node_id).jobs[job["key"]] = job
+        return job
+
+    @app.post("/api/nodes/{node_id}/runs/{key}/stop")
+    async def node_run_stop(node_id: str, key: str) -> dict:
+        return await _node_call(node_id, "stop", {"key": key})
 
     @app.post("/api/tasks", status_code=201)
     async def create_task(body: TaskCreate) -> TaskOut:
