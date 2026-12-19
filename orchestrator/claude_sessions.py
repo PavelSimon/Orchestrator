@@ -27,8 +27,8 @@ from pathlib import Path
 from .config import env_flag
 
 PREVIEW_CHARS = 200
-# Relácia, do ktorej súboru sa zapisovalo za posledných N sekúnd, je "aktívna".
-# GUESS: Claude Code zapisuje počas práce priebežne (každá správa, každý nástroj).
+# Záložné pravidlo, keď register procesov nehlási stav: relácia, do ktorej súboru
+# sa zapisovalo za posledných N sekúnd, je "aktívna".
 DEFAULT_ACTIVE_SECONDS = 120
 
 # Zadania, ktoré nie sú od človeka (výstupy lokálnych príkazov, systémové vsuvky).
@@ -57,9 +57,11 @@ def projects_dir() -> Path:
 
 
 def sessions_registry_dir() -> Path:
-    """GUESS: novšie verzie Claude Code zapisujú bežiace procesy do
-    ``~/.claude/sessions/<pid>.json`` (pid, sessionId, cwd). Ak súbor chýba,
-    rozhoduje len čas posledného zápisu."""
+    """Register bežiacich procesov ``~/.claude/sessions/<pid>.json``.
+
+    Overené na Claude Code 2.1.3xx (12/2026): kľúče pid, sessionId, cwd, name,
+    status ("busy" počas práce, "idle" keď čaká), statusUpdatedAt, kind,
+    entrypoint. Ak súbor alebo status chýba, rozhoduje čas posledného zápisu."""
     if p := os.getenv("ORCH_CLAUDE_SESSIONS_DIR"):
         return Path(p).expanduser()
     return projects_dir().parent / "sessions"
@@ -138,6 +140,7 @@ class _FileState:
     last_at: str | None = None
     custom_title: str | None = None
     ai_title: str | None = None
+    agent_name: str | None = None
     summary: str | None = None
     first_prompt: str | None = None
     last_prompt: str | None = None
@@ -156,10 +159,13 @@ class _FileState:
         if t == "summary" and isinstance(d.get("summary"), str):
             self.summary = d["summary"]
             return
-        if t == "custom-title" and isinstance(d.get("customTitle"), str):  # GUESS: /rename
+        if t == "custom-title" and isinstance(d.get("customTitle"), str):  # overené: názov relácie
             self.custom_title = d["customTitle"]
             return
-        if t == "ai-title" and isinstance(d.get("aiTitle"), str):  # GUESS
+        if t == "agent-name" and isinstance(d.get("agentName"), str):  # overené: meno agenta relácie
+            self.agent_name = d["agentName"]
+            return
+        if t == "ai-title" and isinstance(d.get("aiTitle"), str):  # GUESS: v 2.1.3xx sa nevyskytuje
             self.ai_title = d["aiTitle"]
             return
         if t not in ("user", "assistant"):
@@ -244,14 +250,14 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def running_session_ids(directory: Path | None = None) -> set[str]:
-    """ID relácií, ktorých proces `claude` podľa ~/.claude/sessions ešte žije (GUESS)."""
+def running_sessions(directory: Path | None = None) -> dict[str, dict]:
+    """Relácie so živým procesom `claude` podľa ~/.claude/sessions: id -> {status, name}."""
     directory = directory or sessions_registry_dir()
-    ids: set[str] = set()
+    out: dict[str, dict] = {}
     try:
         files = list(directory.glob("*.json"))
     except OSError:
-        return ids
+        return out
     for f in files:
         try:
             d = json.loads(f.read_text(encoding="utf-8"))
@@ -260,8 +266,16 @@ def running_session_ids(directory: Path | None = None) -> set[str]:
             continue
         sid = d.get("sessionId")
         if isinstance(sid, str) and _alive(pid):
-            ids.add(sid)
-    return ids
+            status, name = d.get("status"), d.get("name")
+            out[sid] = {
+                "status": status if isinstance(status, str) else None,
+                "name": name if isinstance(name, str) and name else None,
+            }
+    return out
+
+
+def running_session_ids(directory: Path | None = None) -> set[str]:
+    return set(running_sessions(directory))
 
 
 def _iso(ts: float) -> str:
@@ -290,8 +304,8 @@ class SessionIndex:
         return st
 
     def _subagent_usage(self, session_dir: Path, inline: _Usage) -> _Usage:
-        """Podagenti: riadky isSidechain v hlavnom súbore a (GUESS) novšie verzie
-        v samostatných súboroch <projekt>/<session-id>/subagents/*.jsonl."""
+        """Podagenti: riadky isSidechain v hlavnom súbore (staršie verzie) a samostatné
+        súbory <projekt>/<session-id>/subagents/agent-*.jsonl (overené na 2.1.3xx)."""
         total = _Usage()
         parts = [inline]
         sub = session_dir / "subagents"
@@ -323,7 +337,7 @@ class SessionIndex:
                 continue
             found.append((s.st_mtime, s.st_size, f))
         found.sort(key=lambda x: x[0], reverse=True)
-        running = running_session_ids()
+        running = running_sessions()
         window = active_seconds()
         out = []
         with self._lock:
@@ -335,8 +349,15 @@ class SessionIndex:
                 if st.session_id is None and st.first_prompt is None and st.summary is None:
                     continue  # prázdny alebo neznámy súbor
                 sid = st.session_id or f.stem
-                proc = sid in running
-                recent = now - mtime <= window
+                reg = running.get(sid)
+                proc = reg is not None
+                status = reg and reg["status"]
+                if status == "busy":
+                    state = "active"
+                elif status:  # proces žije a čaká (idle a pod.)
+                    state = "open"
+                else:  # bez registra: podľa času posledného zápisu
+                    state = "active" if now - mtime <= window else ("open" if proc else "idle")
                 sub = self._subagent_usage(f.with_suffix(""), st.side_usage).as_dict()
                 usage = st.usage.as_dict()
                 out.append(
@@ -344,13 +365,17 @@ class SessionIndex:
                         "id": sid,
                         "project_dir": st.cwd,
                         "project_name": Path(st.cwd).name if st.cwd else f.parent.name,
-                        "title": st.custom_title or st.ai_title or st.summary,
+                        "title": st.custom_title
+                        or (reg and reg["name"])
+                        or st.agent_name
+                        or st.ai_title
+                        or st.summary,
                         "first_prompt": st.first_prompt,
                         "last_prompt": st.last_prompt,
                         "started_at": st.started_at,
                         "last_activity": st.last_at or _iso(mtime),
                         "file_modified": _iso(mtime),
-                        "state": "active" if recent else ("open" if proc else "idle"),
+                        "state": state,
                         "process_running": proc,
                         "prompts": st.prompts,
                         "assistant_messages": st.assistant_messages,
