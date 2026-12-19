@@ -177,6 +177,45 @@ class RunEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class Conversation(_Common, Base):
+    """Trvalá konverzácia: Claude ako orchestrátor si pamätá priebeh (relácia claude CLI)."""
+
+    __tablename__ = "conversations"
+
+    title: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="idle")  # idle / busy
+    model: Mapped[str | None] = mapped_column(String(128), default=None)  # None = podľa nastavení
+    # Relácia `claude` orchestrátora (--session-id / --resume) a jej stály priečinok.
+    orch_session_id: Mapped[str | None] = mapped_column(String(64), default=None)
+    orch_session_ready: Mapped[bool | None] = mapped_column(default=False)
+    workdir: Mapped[str | None] = mapped_column(Text, default=None)
+    # Výsledky delegovaných táskov, ktoré orchestrátor ešte nevidel (pri vypnutom zhrnutí).
+    pending_context: Mapped[str | None] = mapped_column(Text, default=None)
+    last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    archived: Mapped[bool | None] = mapped_column(default=False)
+
+    messages: Mapped[list[ConversationMessage]] = relationship(
+        back_populates="conversation", order_by="ConversationMessage.seq", cascade="all, delete-orphan"
+    )
+
+
+class ConversationMessage(Base):
+    """Správa konverzácie. role: user / assistant / route (rozhodnutie orchestrátora) /
+    delegation (výsledky delegovaných táskov) / system (napr. prerušenie) / error."""
+
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    role: Mapped[str] = mapped_column(String(16))
+    content: Mapped[str] = mapped_column(Text, default="")
+    meta: Mapped[dict | None] = mapped_column(JSON, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")
+
+
 class Setting(Base):
     """Nastavenie zmenené z webu (prekrýva hodnotu z .env). Viď settings.py."""
 

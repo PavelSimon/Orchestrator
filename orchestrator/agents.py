@@ -6,12 +6,15 @@ V MVP sú štyri druhy:
 - OllamaAgent     – lokálny model v LAN cez Ollama HTTP API
 - MockAgent    – offline agent na testovanie bez kľúčov
 
-Codex, Groq a Gemini zatiaľ nie sú implementované (TODO).
+- CodexCLIAgent – volá prihlásené `codex exec` (predplatné ChatGPT), len čítanie
+
+Groq a Gemini zatiaľ nie sú implementované (TODO).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import socket
@@ -111,8 +114,8 @@ class ClaudeAgent(Agent):
 
         self.name = name
         self.model = model
-        self.description = f"Claude ({model}) – všeobecné uvažovanie, kód, texty"
-        self.capabilities = ["code", "long_context", "reasoning"]
+        desc, self.capabilities = claude_profile(model)
+        self.description = f"Claude ({model}, API) – {desc}"
         self._client = AsyncAnthropic(api_key=api_key) if api_key else AsyncAnthropic()
 
     async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
@@ -146,6 +149,21 @@ class ClaudeAgent(Agent):
         return AgentOutput(text, api_usage(msg))
 
 
+def claude_profile(model: str) -> tuple[str, list[str]]:
+    """Popis a schopnosti modelu Claude podľa jeho triedy (pre plánovač a smerovač)."""
+    m = model.lower()
+    if "haiku" in m:
+        return "najrýchlejší a najlacnejší Claude – jednoduché texty, zhrnutia, krátky a bežný kód", ["code", "fast"]
+    if "sonnet" in m:
+        return "silný a lacnejší než Opus – bežný aj väčší kód, analýzy, texty", ["code", "long_context", "reasoning"]
+    return "najsilnejší – náročné uvažovanie, architektúra, zložitý kód", ["code", "long_context", "reasoning"]
+
+
+def claude_agent_name(model: str, main: bool) -> str:
+    """Hlavný model je "claude", slabšie napr. "claude:haiku-5-5"."""
+    return "claude" if main else f"claude:{model.removeprefix('claude-')}"
+
+
 class ClaudeCLIAgent(Agent):
     """Claude cez prihlásené `claude` CLI – využíva predplatné, nie API kľúč."""
 
@@ -155,8 +173,8 @@ class ClaudeCLIAgent(Agent):
         self.name = name
         self.model = model
         self.timeout = timeout
-        self.description = f"Claude ({model}, cez claude CLI) – všeobecné uvažovanie, kód, texty"
-        self.capabilities = ["code", "long_context", "reasoning"]
+        desc, self.capabilities = claude_profile(model)
+        self.description = f"Claude ({model}, predplatné) – {desc}"
 
     async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
         try:
@@ -166,6 +184,108 @@ class ClaudeCLIAgent(Agent):
         except ClaudeCLIError as e:
             raise AgentError(e.kind, str(e), e.retryable) from e
         return AgentOutput(str(data.get("result") or "").strip(), usage_of(data))
+
+
+def codex_usage(usage: dict | None, duration_ms: int | None) -> dict:
+    u = usage or {}
+    return {
+        "input_tokens": max(0, int(u.get("input_tokens") or 0) - int(u.get("cached_input_tokens") or 0)),
+        "output_tokens": int(u.get("output_tokens") or 0),
+        "cache_read_tokens": int(u.get("cached_input_tokens") or 0),
+        "cache_write_tokens": 0,
+        "duration_ms": duration_ms,
+        "via": "codex-cli",
+    }
+
+
+def parse_codex_stream(text: str) -> tuple[str, dict | None, str | None]:
+    """Z `codex exec --json` (JSONL) vyberie poslednú odpoveď, spotrebu a chybu.
+
+    GUESS: tvar udalostí podľa dokumentácie (item.completed s item.type
+    "agent_message", turn.completed s usage, turn.failed / error) – neoverené na mac.local.
+    """
+    answer, usage, error = "", None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+        if t == "item.completed" and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            answer = item["text"]
+        elif t == "turn.completed" and isinstance(ev.get("usage"), dict):
+            usage = ev["usage"]
+        elif t == "turn.failed":
+            err = ev.get("error")
+            error = str(err.get("message") if isinstance(err, dict) else err or "turn.failed")
+        elif t == "error":
+            error = str(ev.get("message") or "chyba")
+    return answer.strip(), usage, error
+
+
+class CodexCLIAgent(Agent):
+    """Codex cez prihlásené `codex exec` (predplatné ChatGPT).
+
+    Beží v prázdnom dočasnom priečinku, v predvolenom sandboxe len na čítanie,
+    bez ukladania relácie (--ephemeral) a s minimálnym prostredím ako claude CLI.
+    """
+
+    kind = "codex-cli"
+
+    def __init__(self, name: str = "codex", model: str | None = None, binary: str = "codex", timeout: float | None = None):
+        self.name = name
+        self.model = model or None
+        self.binary = binary
+        self.timeout = timeout or 900
+        self.description = f"Codex ({model or 'predvolený model'}, predplatné ChatGPT) – kód, skripty, opravy chýb"
+        self.capabilities = ["code"]
+
+    def cmd(self) -> list[str]:
+        return [
+            self.binary, "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
+            *(["-m", self.model] if self.model else []), "-",
+        ]  # fmt: skip
+
+    async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
+        import tempfile
+        import time
+
+        from .claude_cli import cli_env
+
+        prompt = f"{AGENT_SYSTEM}\n\n{build_prompt(subtask, task_prompt, context)}"
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="orch-codex-") as tmp:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *self.cmd(), cwd=tmp, env=cli_env(),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )  # fmt: skip
+            except FileNotFoundError as e:
+                raise AgentError("invalid_request", f"`codex` CLI sa nenašlo ({e})", retryable=False) from e
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(prompt.encode()), self.timeout)
+            except asyncio.TimeoutError as e:
+                proc.kill()
+                await proc.wait()
+                raise AgentError("timeout", f"codex neodpovedal do {self.timeout:.0f} s", retryable=True) from e
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    proc.kill()
+                raise
+        answer, usage, error = parse_codex_stream(out.decode(errors="replace"))
+        if error or (proc.returncode and not answer):
+            msg = (error or err.decode(errors="replace").strip() or f"codex skončil s kódom {proc.returncode}")[:2000]
+            low = msg.lower()
+            if "login" in low or "auth" in low:
+                raise AgentError("auth", msg + " – prihlás sa: `codex login`", retryable=False)
+            raise AgentError("rate_limited" if "limit" in low else "provider_error", msg, retryable=True)
+        return AgentOutput(answer, codex_usage(usage, round((time.monotonic() - started) * 1000)))
 
 
 class OllamaAgent(Agent):
@@ -352,10 +472,21 @@ def candidates_from_settings(cfg, anthropic_api_key: str | None = None) -> list[
     Pozor: pri Ollama hoste s models="auto" sa synchrónne pýta /api/tags.
     """
     out: list[Agent] = []
-    if cfg.claude_backend == "cli":
-        out.append(ClaudeCLIAgent(model=cfg.claude_model, timeout=cfg.claude_timeout))
-    elif cfg.claude_backend == "api":
-        out.append(ClaudeAgent(model=cfg.claude_model, api_key=anthropic_api_key))
+    extra = [m for m in getattr(cfg, "claude_extra_models", []) if m != cfg.claude_model]
+    for model in [cfg.claude_model, *extra]:
+        name = claude_agent_name(model, model == cfg.claude_model)
+        if cfg.claude_backend == "cli":
+            out.append(ClaudeCLIAgent(name=name, model=model, timeout=cfg.claude_timeout))
+        elif cfg.claude_backend == "api":
+            out.append(ClaudeAgent(name=name, model=model, api_key=anthropic_api_key))
+    if getattr(cfg, "codex_enabled", False):
+        from .cli_tools import TOOLS, tool_bin
+
+        binary = tool_bin(TOOLS["codex"])
+        if binary:
+            out.append(CodexCLIAgent(model=cfg.codex_model or None, binary=binary, timeout=cfg.claude_timeout))
+        else:
+            log.warning("Codex je zapnutý, ale `codex` CLI sa na serveri nenašlo")
     multi = sum(h.enabled for h in cfg.ollama_hosts) > 1
     for host in cfg.ollama_hosts:
         if not host.enabled:

@@ -13,6 +13,7 @@
   <p class="brand"><span class="logo" aria-hidden="true">◆</span>Orchestrátor</p>
   <nav class="top" aria-label="Hlavná navigácia">
     <a href="#/" data-view="dashboard">Dashboard</a>
+    <a href="#/konverzacie" data-view="conversations">Konverzácie</a>
     <a href="#/ulohy" data-view="tasks">Úlohy</a>
     <a href="#/statistiky" data-view="stats">Štatistiky</a>
     <a href="#/relacie" data-view="sessions">Relácie</a>
@@ -37,6 +38,7 @@
 <div id="tasks"></div>
 </section>
 
+<section class="view" id="view-conversations" data-title="Konverzácie" hidden></section>
 <section class="view" id="view-stats" data-title="Štatistiky" hidden></section>
 <section class="view" id="view-sessions" data-title="Relácie" hidden></section>
 
@@ -50,6 +52,7 @@
 <script src="/static/stats.js"></script>
 <script src="/static/sessions.js"></script>
 <script src="/static/dashboard.js"></script>
+<script src="/static/conversations.js"></script>
 <script>
 // Prístupový token (ORCH_API_TOKEN) sa drží len v tomto prehliadači (localStorage).
 // Dá sa odovzdať aj odkazom http://server:8000/#token=... – časť za # sa na server neposiela.
@@ -128,6 +131,12 @@ function sessionLink(src) {
   if (!src || !src.session_id) return "";
   return `#/relacie/${encodeURIComponent(src.node_ref || "server")}/${encodeURIComponent(src.session_id)}`;
 }
+function convBlock(t) {
+  const src = t.source;
+  if (!src || src.type !== "conversation") return "";
+  return `<div class="stage sess-src"><span class="agent">Ťah konverzácie „${esc(src.conversation_title || "")}“ ·
+    <a href="#/konverzacie/${encodeURIComponent(src.conversation_id)}">otvoriť konverzáciu</a></span></div>`;
+}
 function sessionBlock(t) {
   const src = t.source;
   if (!src || src.type !== "claude_session") return "";
@@ -157,7 +166,7 @@ function renderTask(t) {
     <header data-id="${esc(t.id)}" role="button" tabindex="0" aria-expanded="${isOpen}"><span class="chev" aria-hidden="true"></span><div class="tmain"><b>${esc(t.title)}</b>
       <div class="agent">${esc(t.result_summary || t.prompt)}</div>${taskTimes(t)}</div>${badge(t.status)}</header>
     ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
-    ${isOpen ? sessionBlock(t) : ""}
+    ${isOpen ? sessionBlock(t) + convBlock(t) : ""}
     ${isOpen && t.planner_usage ? `<div class="stage"><span class="agent">Plánovanie (${esc(t.planner || "")})</span>${contextBar(t.planner_usage)}</div>` : ""}
     ${isOpen ? stages : ""}
   </div>`;
@@ -206,15 +215,17 @@ async function loadInfo() {
     `Plánovač: ${i.planner} · Agenti: ${i.agents.join(", ")} · Uzly: ${nodes.map(n => `${n.hostname} (${n.role})`).join(", ")}`;
 }
 
-// #/ = dashboard, #/ulohy[/<id>], #/statistiky, #/relacie = relácie Claude Code, #/nastavenia.
-const ROUTES = { "#/ulohy": "tasks", "#/nastavenia": "settings", "#/statistiky": "stats", "#/relacie": "sessions" };
+// #/ = dashboard, #/konverzacie[/<id>], #/ulohy[/<id>], #/statistiky, #/relacie = relácie Claude Code, #/nastavenia.
+const ROUTES = { "#/ulohy": "tasks", "#/nastavenia": "settings", "#/statistiky": "stats", "#/relacie": "sessions",
+  "#/konverzacie": "conversations" };
 function route() {
   const h = location.hash;
   const view = Object.entries(ROUTES).find(([p]) => h.startsWith(p))?.[1] || "dashboard";
   document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
-  for (const v of ["dashboard", "tasks", "stats", "sessions", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
+  for (const v of ["dashboard", "conversations", "tasks", "stats", "sessions", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
   if (view !== "sessions") Sessions.stop();
   if (view !== "dashboard") Dashboard.stop();
+  if (view !== "conversations") Conversations.stop();
   if (view === "tasks" && h.startsWith("#/ulohy/")) {
     focusTask = h.slice(8);
     Collapse.set(taskKey(focusTask), false);
@@ -225,6 +236,10 @@ function route() {
   else if (view === "sessions") {
     const [, n, sid] = h.match(/^#\/relacie\/([^/]+)\/([^/]+)/) || [];
     Sessions.show(document.getElementById("view-sessions"), n ? { node: decodeURIComponent(n), sid: decodeURIComponent(sid) } : null);
+  }
+  else if (view === "conversations") {
+    const m = h.match(/^#\/konverzacie\/([^/]+)/);
+    Conversations.show(document.getElementById("view-conversations"), m ? decodeURIComponent(m[1]) : null);
   }
   else if (view === "dashboard") Dashboard.show(document.getElementById("view-dashboard"));
   else loadInfo().catch(() => {});

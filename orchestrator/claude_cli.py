@@ -51,7 +51,15 @@ def cli_env() -> dict[str, str]:
     return env
 
 
-def build_cmd(model: str, system: str, json_schema: dict | None = None) -> list[str]:
+def build_cmd(
+    model: str, system: str, json_schema: dict | None = None, session_id: str | None = None, resume: bool = False
+) -> list[str]:
+    """``session_id`` zapne trvalú reláciu (konverzácie): prvé volanie ``--session-id``,
+    ďalšie ``--resume``. Bez neho sa relácia neukladá."""
+    if session_id:
+        session = ["--resume", session_id] if resume else ["--session-id", session_id]
+    else:
+        session = ["--no-session-persistence"]
     cmd = [
         claude_bin(),
         "-p",
@@ -59,7 +67,7 @@ def build_cmd(model: str, system: str, json_schema: dict | None = None) -> list[
         "--tools", "",
         "--strict-mcp-config",
         "--setting-sources", "",
-        "--no-session-persistence",
+        *session,
         "--model", model,
         "--system-prompt", system,
     ]  # fmt: skip
@@ -84,14 +92,21 @@ async def run_claude_cli(
     model: str,
     json_schema: dict | None = None,
     timeout: float | None = None,
+    session_id: str | None = None,
+    resume: bool = False,
+    cwd: str | None = None,
 ) -> dict:
-    """Spustí `claude -p` a vráti jeho JSON výsledok (kľúče result, structured_output, usage…)."""
+    """Spustí `claude -p` a vráti jeho JSON výsledok (kľúče result, structured_output, usage…).
+
+    ``session_id`` + ``cwd``: trvalá relácia v stálom priečinku (Claude Code hľadá
+    reláciu podľa priečinka, preto musí byť pri každom volaní rovnaký).
+    """
     timeout = timeout or float(os.getenv("ORCH_CLAUDE_TIMEOUT", "900"))
-    with tempfile.TemporaryDirectory(prefix="orch-claude-") as workdir:
+    with tempfile.TemporaryDirectory(prefix="orch-claude-") as tmp:
         try:
             proc = await asyncio.create_subprocess_exec(
-                *build_cmd(model, system, json_schema),
-                cwd=workdir,
+                *build_cmd(model, system, json_schema, session_id, resume),
+                cwd=cwd or tmp,
                 env=cli_env(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -105,6 +120,10 @@ async def run_claude_cli(
             proc.kill()
             await proc.wait()
             raise ClaudeCLIError("timeout", f"claude CLI neodpovedalo do {timeout:.0f} s", True) from e
+        except asyncio.CancelledError:  # zastavené z webu – proces nesmie ostať bežať
+            if proc.returncode is None:
+                proc.kill()
+            raise
 
     data = parse_stream(out.decode(errors="replace"))
     if not data:

@@ -23,6 +23,7 @@ PROVIDER_LABEL = {
     "claude-cli": "Claude (predplatné)",
     "claude-api": "Claude API",
     "ollama": "Ollama (lokálne)",
+    "codex-cli": "Codex (predplatné)",
     "mock": "Testovací",
 }
 
@@ -39,7 +40,9 @@ def provider_of(usage: dict | None, agent: str = "") -> str:
         return "ollama"
     if agent.startswith("mock"):
         return "mock"
-    return "claude-cli" if agent == "claude" else "unknown"
+    if agent == "codex":
+        return "codex-cli"
+    return "claude-cli" if agent == "claude" or agent.startswith("claude:") else "unknown"
 
 
 def tokens(usage: dict | None) -> int:

@@ -35,6 +35,18 @@ SECRETS: dict[str, str] = {
 }
 
 
+# Predvolené pravidlá smerovania v konverzáciách. Používateľ ich mení v Nastaveniach;
+# orchestrátor (Claude) ich dostane pri každej správe. GUESS: rozumný štart, nie overené.
+DEFAULT_ROUTING_RULES = """\
+- Krátke otázky, na ktoré treba kontext tejto konverzácie, rozhodnutia a náročné uvažovanie rieš sám.
+- Preklady, zhrnutia, preformulovanie, extrakciu údajov, jednoduché vysvetlenia a formátovanie deleguj na lokálny model (ollama:*).
+- Čokoľvek s osobnými alebo citlivými údajmi (heslá, zdravie, financie, interné dokumenty) smie ísť len na lokálny model (dáta neopustia LAN).
+- Bežný kód, testy, refaktoring a stredne náročné analýzy deleguj na slabší Claude (najprv Haiku, pri väčšej zložitosti Sonnet), prípadne Codex.
+- Ak sa úloha dá rozdeliť na nezávislé časti, zadaj ich ako samostatné tásky (pobežia paralelne).
+- Keď si nie si istý, či to lacnejší model zvládne, urob to sám.
+"""
+
+
 class OllamaHost(BaseModel):
     url: str
     # "auto" = všetky lokálne chatovacie modely na hoste, inak zoznam názvov.
@@ -59,6 +71,29 @@ class Settings(BaseModel):
     disabled_agents: list[str] = []
     max_parallel: int = Field(4, ge=1, le=64)
     max_attempts: int = Field(3, ge=1, le=10)
+    # Slabšie (lacnejšie) modely Claude ako ďalší agenti; volajú sa rovnakým spôsobom ako hlavný.
+    claude_extra_models: list[str] = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+    # Codex CLI ako agent (ak je nainštalované a prihlásené na serveri).
+    codex_enabled: bool = False
+    codex_model: str = ""
+    # Konverzácie: model orchestrátora ("" = claude_model) a pravidlá smerovania.
+    conv_model: str = ""
+    routing_delegate: bool = True
+    routing_rules: str = Field(DEFAULT_ROUTING_RULES, max_length=8000)
+    routing_summarize: bool = True
+    routing_max_tasks: int = Field(3, ge=1, le=8)
+    routing_excluded_agents: list[str] = []
+
+    @field_validator("claude_extra_models")
+    @classmethod
+    def _models(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for m in (x.strip() for x in v):
+            if m and m not in out:
+                if not m.replace("-", "").replace(".", "").replace("_", "").isalnum():
+                    raise ValueError(f"Neplatný názov modelu: {m}")
+                out.append(m)
+        return out
 
     @field_validator("ollama_hosts")
     @classmethod
@@ -80,6 +115,15 @@ class SettingsPatch(BaseModel):
     disabled_agents: list[str] | None = None
     max_parallel: int | None = Field(None, ge=1, le=64)
     max_attempts: int | None = Field(None, ge=1, le=10)
+    claude_extra_models: list[str] | None = None
+    codex_enabled: bool | None = None
+    codex_model: str | None = None
+    conv_model: str | None = None
+    routing_delegate: bool | None = None
+    routing_rules: str | None = Field(None, max_length=8000)
+    routing_summarize: bool | None = None
+    routing_max_tasks: int | None = Field(None, ge=1, le=8)
+    routing_excluded_agents: list[str] | None = None
 
 
 def env_defaults() -> dict:
