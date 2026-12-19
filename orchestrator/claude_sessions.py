@@ -375,6 +375,10 @@ class SessionIndex:
             found.append((s.st_mtime, s.st_size, f))
         found.sort(key=lambda x: x[0], reverse=True)
         running = running_sessions()
+        # Keď register procesov existuje (Claude Code 2.1.3xx zapisuje každý proces
+        # vrátane `claude -p`), je smerodajný: relácia bez živého procesu nepracuje.
+        # Čas posledného zápisu rozhoduje len pri starších verziách bez registra.
+        has_registry = sessions_registry_dir().is_dir()
         window = active_seconds()
         out = []
         with self._lock:
@@ -393,8 +397,12 @@ class SessionIndex:
                     state = "active"
                 elif status:  # proces žije a čaká (idle a pod.)
                     state = "open"
+                elif proc:
+                    state = "open"
+                elif has_registry:
+                    state = "idle"
                 else:  # bez registra: podľa času posledného zápisu
-                    state = "active" if now - mtime <= window else ("open" if proc else "idle")
+                    state = "active" if now - mtime <= window else "idle"
                 sub = self._subagent_usage(f.with_suffix(""), st.side_usage).as_dict()
                 usage = st.usage.as_dict()
                 out.append(
