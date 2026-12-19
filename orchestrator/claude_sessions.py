@@ -1,0 +1,376 @@
+"""Prehľad relácií Claude Code na tomto serveri (len na čítanie).
+
+Claude Code ukladá každú reláciu ako JSONL súbor:
+``~/.claude/projects/<zakódovaný-priečinok>/<session-id>.jsonl``. Tento modul tie
+súbory iba číta a vytiahne z nich krátky prehľad: priečinok projektu, názov alebo
+prvé zadanie, poslednú aktivitu, či relácia práve beží a spotrebu tokenov.
+
+Súkromie: nič sa nikam neposiela ani neukladá, výsledok ide len do API tohto
+servera (chráneného tokenom). Texty zadaní sa skracujú. Cesta je nastaviteľná
+(ORCH_CLAUDE_PROJECTS_DIR, inak CLAUDE_CONFIG_DIR/projects, inak ~/.claude/projects)
+a funkcia sa dá vypnúť cez ORCH_CLAUDE_SESSIONS=0.
+
+Formát JSONL nie je verejne zdokumentovaný, preto je čítanie zhovievavé:
+neznáme riadky sa preskočia. Miesta, kde formát odhadujeme, sú označené GUESS.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .config import env_flag
+
+PREVIEW_CHARS = 200
+# Relácia, do ktorej súboru sa zapisovalo za posledných N sekúnd, je "aktívna".
+# GUESS: Claude Code zapisuje počas práce priebežne (každá správa, každý nástroj).
+DEFAULT_ACTIVE_SECONDS = 120
+
+# Zadania, ktoré nie sú od človeka (výstupy lokálnych príkazov, systémové vsuvky).
+_NOISE_PREFIXES = (
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<system-reminder>",
+    "Caveat:",
+    "[Request interrupted",
+)
+
+
+def enabled() -> bool:
+    return env_flag("ORCH_CLAUDE_SESSIONS", True)
+
+
+def projects_dir() -> Path:
+    if p := os.getenv("ORCH_CLAUDE_PROJECTS_DIR"):
+        return Path(p).expanduser()
+    base = os.getenv("CLAUDE_CONFIG_DIR") or "~/.claude"
+    return Path(base).expanduser() / "projects"
+
+
+def sessions_registry_dir() -> Path:
+    """GUESS: novšie verzie Claude Code zapisujú bežiace procesy do
+    ``~/.claude/sessions/<pid>.json`` (pid, sessionId, cwd). Ak súbor chýba,
+    rozhoduje len čas posledného zápisu."""
+    if p := os.getenv("ORCH_CLAUDE_SESSIONS_DIR"):
+        return Path(p).expanduser()
+    return projects_dir().parent / "sessions"
+
+
+def active_seconds() -> int:
+    try:
+        return max(5, int(os.getenv("ORCH_CLAUDE_ACTIVE_SECONDS", DEFAULT_ACTIVE_SECONDS)))
+    except ValueError:
+        return DEFAULT_ACTIVE_SECONDS
+
+
+def _short(text: str, n: int = PREVIEW_CHARS) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
+def _prompt_text(message: dict) -> str | None:
+    """Text, ktorý napísal človek; None pre výsledky nástrojov a systémové vsuvky."""
+    content = message.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        if not parts:  # napr. len tool_result
+            return None
+        text = "\n".join(parts)
+    else:
+        return None
+    text = text.strip()
+    if not text or text.startswith(_NOISE_PREFIXES):
+        return None
+    return text
+
+
+@dataclass
+class _Usage:
+    input: int = 0
+    output: int = 0
+    cache_creation: int = 0
+    cache_read: int = 0
+
+    def add(self, u: dict, sign: int = 1) -> None:
+        def g(k: str) -> int:
+            v = u.get(k)
+            return v if isinstance(v, int) else 0
+
+        self.input += sign * g("input_tokens")
+        self.output += sign * g("output_tokens")
+        self.cache_creation += sign * g("cache_creation_input_tokens")
+        self.cache_read += sign * g("cache_read_input_tokens")
+
+    def as_dict(self) -> dict:
+        d = {
+            "input": self.input,
+            "output": self.output,
+            "cache_creation": self.cache_creation,
+            "cache_read": self.cache_read,
+        }
+        d["total"] = sum(d.values())
+        return d
+
+
+@dataclass
+class _FileState:
+    """Priebežne načítaný stav jedného JSONL súboru (číta sa len prírastok)."""
+
+    offset: int = 0
+    mtime: float = 0.0
+    size: int = 0
+    session_id: str | None = None
+    cwd: str | None = None
+    git_branch: str | None = None
+    version: str | None = None
+    started_at: str | None = None
+    last_at: str | None = None
+    custom_title: str | None = None
+    ai_title: str | None = None
+    summary: str | None = None
+    first_prompt: str | None = None
+    last_prompt: str | None = None
+    prompts: int = 0
+    assistant_messages: int = 0
+    models: dict[str, int] = field(default_factory=dict)
+    usage: _Usage = field(default_factory=_Usage)
+    # Podagenti (isSidechain) – staršie verzie ich píšu do toho istého súboru.
+    side_usage: _Usage = field(default_factory=_Usage)
+    # Claude Code zapisuje jednu odpoveď API ako viac riadkov (po blokoch) s tou
+    # istou usage – počítame ju raz, podľa message.id (posledná hodnota vyhráva).
+    _usage_by_msg: dict[str, dict] = field(default_factory=dict)
+
+    def feed(self, d: dict) -> None:
+        t = d.get("type")
+        if t == "summary" and isinstance(d.get("summary"), str):
+            self.summary = d["summary"]
+            return
+        if t == "custom-title" and isinstance(d.get("customTitle"), str):  # GUESS: /rename
+            self.custom_title = d["customTitle"]
+            return
+        if t == "ai-title" and isinstance(d.get("aiTitle"), str):  # GUESS
+            self.ai_title = d["aiTitle"]
+            return
+        if t not in ("user", "assistant"):
+            return
+        self.session_id = d.get("sessionId") or self.session_id
+        self.cwd = d.get("cwd") or self.cwd
+        self.git_branch = d.get("gitBranch") or self.git_branch
+        self.version = d.get("version") or self.version
+        ts = d.get("timestamp")
+        if isinstance(ts, str):
+            self.started_at = self.started_at or ts
+            if not self.last_at or ts > self.last_at:
+                self.last_at = ts
+        msg = d.get("message")
+        if not isinstance(msg, dict):
+            return
+        if d.get("isSidechain"):
+            if t == "assistant":
+                self._count_usage(msg, d, self.side_usage)
+            return
+        if t == "user":
+            if d.get("isMeta") or d.get("isCompactSummary"):
+                return
+            text = _prompt_text(msg)
+            if text:
+                self.prompts += 1
+                short = _short(text)
+                self.first_prompt = self.first_prompt or short
+                self.last_prompt = short
+        elif self._count_usage(msg, d, self.usage):
+            self.assistant_messages += 1
+            model = msg.get("model")
+            if isinstance(model, str) and model and not model.startswith("<"):
+                self.models[model] = self.models.get(model, 0) + 1
+
+    def _count_usage(self, msg: dict, d: dict, into: _Usage) -> bool:
+        """Pripočíta usage odpovede; vráti True, ak je to nová odpoveď."""
+        mid = msg.get("id") or d.get("uuid")
+        if not mid:
+            return False
+        new = mid not in self._usage_by_msg
+        old = self._usage_by_msg.get(mid)
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            if old:
+                into.add(old, -1)
+            into.add(usage)
+            self._usage_by_msg[mid] = usage
+        elif new:
+            self._usage_by_msg[mid] = {}
+        return new
+
+
+def _read_increment(path: Path, st: _FileState) -> None:
+    with path.open("rb") as f:
+        f.seek(st.offset)
+        chunk = f.read()
+    end = chunk.rfind(b"\n")
+    if end < 0:  # zatiaľ len rozpísaný riadok
+        return
+    for raw in chunk[: end + 1].splitlines():
+        if not raw.strip():
+            continue
+        try:
+            d = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(d, dict):
+            st.feed(d)
+    st.offset += end + 1
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def running_session_ids(directory: Path | None = None) -> set[str]:
+    """ID relácií, ktorých proces `claude` podľa ~/.claude/sessions ešte žije (GUESS)."""
+    directory = directory or sessions_registry_dir()
+    ids: set[str] = set()
+    try:
+        files = list(directory.glob("*.json"))
+    except OSError:
+        return ids
+    for f in files:
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            pid = int(d.get("pid") or f.stem)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        sid = d.get("sessionId")
+        if isinstance(sid, str) and _alive(pid):
+            ids.add(sid)
+    return ids
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class SessionIndex:
+    """Cache stavu súborov; pri každom volaní sa dočíta len to, čo pribudlo."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self._root = root
+        self._files: dict[Path, _FileState] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def root(self) -> Path:
+        return self._root or projects_dir()
+
+    def _state(self, path: Path, mtime: float, size: int) -> _FileState:
+        st = self._files.get(path)
+        if st is None or size < st.offset:  # nový alebo prepísaný súbor
+            st = self._files[path] = _FileState()
+        if size != st.size or mtime != st.mtime:
+            _read_increment(path, st)
+            st.size, st.mtime = size, mtime
+        return st
+
+    def _subagent_usage(self, session_dir: Path, inline: _Usage) -> _Usage:
+        """Podagenti: riadky isSidechain v hlavnom súbore a (GUESS) novšie verzie
+        v samostatných súboroch <projekt>/<session-id>/subagents/*.jsonl."""
+        total = _Usage()
+        parts = [inline]
+        sub = session_dir / "subagents"
+        if sub.is_dir():
+            for f in sub.glob("*.jsonl"):
+                try:
+                    s = f.stat()
+                    st = self._state(f, s.st_mtime, s.st_size)
+                except OSError:
+                    continue
+                parts += [st.usage, st.side_usage]
+        for u in parts:
+            total.input += u.input
+            total.output += u.output
+            total.cache_creation += u.cache_creation
+            total.cache_read += u.cache_read
+        return total
+
+    def list(self, limit: int = 50, now: float | None = None) -> dict:
+        root = self.root
+        now = time.time() if now is None else now
+        if not root.is_dir():
+            return {"available": False, "root": str(root), "sessions": [], "total": 0}
+        found: list[tuple[float, int, Path]] = []
+        for f in root.glob("*/*.jsonl"):
+            try:
+                s = f.stat()
+            except OSError:
+                continue
+            found.append((s.st_mtime, s.st_size, f))
+        found.sort(key=lambda x: x[0], reverse=True)
+        running = running_session_ids()
+        window = active_seconds()
+        out = []
+        with self._lock:
+            for mtime, size, f in found[:limit]:
+                try:
+                    st = self._state(f, mtime, size)
+                except OSError:
+                    continue
+                if st.session_id is None and st.first_prompt is None and st.summary is None:
+                    continue  # prázdny alebo neznámy súbor
+                sid = st.session_id or f.stem
+                proc = sid in running
+                recent = now - mtime <= window
+                sub = self._subagent_usage(f.with_suffix(""), st.side_usage).as_dict()
+                usage = st.usage.as_dict()
+                out.append(
+                    {
+                        "id": sid,
+                        "project_dir": st.cwd,
+                        "project_name": Path(st.cwd).name if st.cwd else f.parent.name,
+                        "title": st.custom_title or st.ai_title or st.summary,
+                        "first_prompt": st.first_prompt,
+                        "last_prompt": st.last_prompt,
+                        "started_at": st.started_at,
+                        "last_activity": st.last_at or _iso(mtime),
+                        "file_modified": _iso(mtime),
+                        "state": "active" if recent else ("open" if proc else "idle"),
+                        "process_running": proc,
+                        "prompts": st.prompts,
+                        "assistant_messages": st.assistant_messages,
+                        "models": sorted(st.models, key=st.models.get, reverse=True),
+                        "git_branch": st.git_branch,
+                        "claude_version": st.version,
+                        "tokens": usage if usage["total"] else None,
+                        "subagent_tokens": sub if sub["total"] else None,
+                        "size_bytes": size,
+                    }
+                )
+            # zahoď cache súborov, ktoré už nie sú v zozname
+            keep = {f for _, _, f in found[: limit]}
+            for p in list(self._files):
+                if p not in keep and p.parent.name != "subagents":
+                    del self._files[p]
+        return {
+            "available": True,
+            "root": str(root),
+            "active_seconds": window,
+            "total": len(found),
+            "sessions": out,
+        }
