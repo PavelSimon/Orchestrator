@@ -36,6 +36,7 @@
 <nav class="top">
   <h1>Orchestrátor</h1>
   <a href="#/" data-view="tasks">Úlohy</a>
+  <a href="#/relacie" data-view="sessions">Relácie</a>
   <a href="#/nastavenia" data-view="settings">Nastavenia</a>
 </nav>
 <div class="meta" id="info">načítavam…</div>
@@ -48,6 +49,8 @@
 
 <div id="tasks"></div>
 </section>
+
+<section class="view" id="view-sessions" hidden></section>
 
 <section class="view" id="view-settings" hidden></section>
 
@@ -174,13 +177,15 @@ async function loadInfo() {
     `Plánovač: ${i.planner} · Agenti: ${i.agents.join(", ")} · Uzly: ${nodes.map(n => `${n.hostname} (${n.role})`).join(", ")}`;
 }
 
-// Jednoduché smerovanie podľa #: #/ = úlohy, #/nastavenia = nastavenia.
+// Jednoduché smerovanie podľa #: #/ = úlohy, #/relacie = relácie Claude Code, #/nastavenia = nastavenia.
 function route() {
-  const view = location.hash.startsWith("#/nastavenia") ? "settings" : "tasks";
+  const h = location.hash;
+  const view = h.startsWith("#/nastavenia") ? "settings" : h.startsWith("#/relacie") ? "sessions" : "tasks";
   document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
-  document.getElementById("view-tasks").hidden = view !== "tasks";
-  document.getElementById("view-settings").hidden = view !== "settings";
+  for (const v of ["tasks", "sessions", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
+  if (view !== "sessions") Sessions.stop();
   if (view === "settings") Settings.show(document.getElementById("view-settings"));
+  else if (view === "sessions") Sessions.show(document.getElementById("view-sessions"));
   else loadInfo().catch(() => {});
 }
 window.addEventListener("hashchange", route);
@@ -192,5 +197,6 @@ loadInfo().then(() => {
 }).catch(() => { document.getElementById("info").textContent = "Bez prístupu – obnov stránku a zadaj token."; });
 </script>
 <script src="/static/settings.js"></script>
+<script src="/static/sessions.js"></script>
 </body>
 </html>

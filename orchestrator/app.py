@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
-from . import cli_tools
+from . import claude_sessions, cli_tools
 from . import settings as cfgmod
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
 from .config import api_token, env_flag
@@ -259,6 +259,18 @@ def create_app(
             tool = cli_tools.TOOLS[name]
             cmd = " ".join([name, *tool.login_args])
             raise HTTPException(409, {"message": str(e), "command": cmd}) from e
+
+    # --- Relácie Claude Code na serveri (len na čítanie) -------------------
+
+    session_index = claude_sessions.SessionIndex()
+
+    @app.get("/api/claude-sessions")
+    async def claude_session_list(limit: int = 50) -> dict:
+        """Prehľad lokálnych relácií Claude Code z ~/.claude/projects. Nič neodchádza mimo server."""
+        if not claude_sessions.enabled():
+            return {"available": False, "disabled": True, "sessions": [], "total": 0}
+        limit = max(1, min(limit, 500))
+        return await asyncio.to_thread(session_index.list, limit)
 
     @app.get("/api/nodes")
     async def list_nodes() -> list[NodeOut]:
