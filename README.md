@@ -110,7 +110,8 @@ servera sa zobrazí až po prvom volaní Claude.
 Na `http://<server>:8000/#/relacie` je prehľad relácií Claude Code, ktoré bežia alebo
 bežali na serveri pod tým istým účtom ako orchestrátor: priečinok projektu, názov alebo
 prvé zadanie, posledná aktivita, stav (*pracuje* / *otvorená* / *neaktívna*) a spotreba
-tokenov (vrátane cache a podagentov). Stránka je len na čítanie a obnovuje sa každých 5 s.
+tokenov (vrátane cache a podagentov). Stránka sa obnovuje každých 5 s. V detaile relácie je
+história (posledných 40 zadaní a odpovedí) a pri neaktívnej relácii tlačidlo **Pokračovať**.
 
 Server iba číta lokálne súbory `~/.claude/projects/*/*.jsonl`; dáta neodchádzajú mimo
 server, nikam sa neukladajú a zadania sa skracujú na 200 znakov. Nastavenia v `.env`:
@@ -124,7 +125,18 @@ server, nikam sa neukladajú a zadania sa skracujú na 200 znakov. Nastavenia v 
 Formát týchto súborov Claude Code oficiálne nedokumentuje, preto je čítanie zhovievavé
 a odhady sú v kóde označené `GUESS` (napr. názov z `/rename`, podagenti v podpriečinku
 `subagents/`, register bežiacich procesov v `~/.claude/sessions/`). Relácie, ktoré spúšťa
-sám orchestrátor (`claude -p` bez ukladania relácie), sa tu neukážu.
+sám orchestrátor (`claude -p` bez ukladania relácie), sa tu neukážu. Zo zobrazených zadaní
+sa odstraňujú interné obaly (`<system-reminder>`, udalosti vzdialených relácií a pod.).
+
+**Pokračovať z webu.** Pri relácii, ktorej proces `claude` nebeží (stav *neaktívna*), možno
+poslať nové zadanie. Server spustí nemodifikované `claude -p --resume <id>` v priečinku
+projektu relácie, odpoveď a použité nástroje ukazuje priebežne na webe a Claude Code ju
+zapíše do tej istej relácie, takže sa dá ďalej otvoriť aj v termináli (`claude --resume`).
+Relácia otvorená v termináli alebo appke sa z webu nedá ovládať (dva procesy by zapisovali
+do jedného súboru). V `-p` režime sa nikto nemá koho opýtať na povolenie, takže nástroje,
+ktoré nie sú povolené v `settings.json` Claude Code, sa odmietnu a web ich vypíše; voliteľne
+režim *acceptEdits* (úpravy súborov bez pýtania). Vypnutie: `ORCH_CLAUDE_RESUME=0`, časový
+limit `ORCH_CLAUDE_RESUME_TIMEOUT` (predvolene 3600 s).
 
 ### Trvalý beh na macOS (launchd)
 
@@ -163,7 +175,11 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `GET` | `/api/stats?days=30&tz_offset=60` | spotreba podľa providera, modelu, dňa a úlohy, limity |
 | `GET` | `/api/cli`, `/api/cli/{nástroj}` | stav CLI (claude, codex, gemini) |
 | `POST` | `/api/cli/{nástroj}/login` | otvorí na serveri Terminál s prihlásením do CLI |
-| `GET` | `/api/claude-sessions?limit=50` | relácie Claude Code na serveri (len na čítanie) |
+| `GET` | `/api/claude-sessions?limit=50` | relácie Claude Code na serveri |
+| `GET` | `/api/claude-sessions/{id}/history?limit=40` | posledné zadania a odpovede relácie |
+| `POST` | `/api/claude-sessions/{id}/resume` | `{"prompt", "permission_mode"}` pokračuje v neaktívnej relácii |
+| `GET` | `/api/claude-sessions/{id}/resume` | stav a výstup posledného pokračovania |
+| `POST` | `/api/claude-sessions/{id}/resume/stop` | zastaví bežiace pokračovanie |
 | `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/relacie` = Relácie, `#/nastavenia` = Nastavenia |
 
 ## Štruktúra
@@ -178,6 +194,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/settings.py` – nastavenia z webu nad `.env`, tajomstvá
 - `orchestrator/cli_tools.py` – stav a prihlásenie CLI nástrojov (Terminál na serveri)
 - `orchestrator/stats.py` – agregácia spotreby pre `/api/stats`
+- `orchestrator/claude_sessions.py` – prehľad relácií Claude Code, `claude_resume.py` – história a pokračovanie
 - `orchestrator/claude_sessions.py` – prehľad lokálnych relácií Claude Code (`~/.claude/projects`)
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),

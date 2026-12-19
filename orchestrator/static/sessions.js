@@ -1,11 +1,17 @@
-// Stránka Relácie: prehľad relácií Claude Code na serveri (len na čítanie).
+// Stránka Relácie: prehľad relácií Claude Code na serveri a pokračovanie v neaktívnych.
 // Dáta číta server z lokálnych súborov ~/.claude/projects; nič neodchádza mimo LAN.
+// Pokračovanie spúšťa na serveri `claude -p --resume <id>` v priečinku relácie.
 // Používa api(), esc(), fmtTime() a fmtDuration() z index.html.
 const Sessions = (() => {
   let root = null;
   let timer = null;
   let filter = "all";            // all | active
   const open = new Set();         // rozbalené relácie
+  const hist = new Map();         // id -> {messages} alebo {error}
+  const jobs = new Map();         // id -> posledné pokračovanie z webu
+  const drafts = new Map();       // id -> rozpísané zadanie
+  const modes = new Map();        // id -> režim povolení
+  let last = null;                // posledné dáta zoznamu
 
   const STATE = {
     active: ["pracuje", "good", "Claude Code práve pracuje (stav z registra procesov)"],
@@ -32,6 +38,63 @@ const Sessions = (() => {
     return `<span title="${esc(title)}">${fmtTokens(t.input + t.output)} <span class="muted small">+ cache ${fmtTokens(t.cache_creation + t.cache_read)}</span></span>`;
   }
 
+  const JOB = { running: ["beží", "warn"], done: ["hotovo", "good"], error: ["chyba", "bad"], stopped: ["zastavené", ""] };
+  const text = t => `<div class="msg-text">${esc(t)}</div>`;
+
+  function historyBlock(s) {
+    const h = hist.get(s.id);
+    if (!h) return `<p class="muted small">Načítavam históriu…</p>`;
+    if (h.error) return `<p class="err small">História sa nedá načítať: ${esc(h.error)}</p>`;
+    if (!h.messages.length) return `<p class="muted small">Relácia zatiaľ nemá správy.</p>`;
+    return `<div class="sess-hist">${h.total > h.messages.length ? `<p class="muted small">… zobrazených posledných ${h.messages.length} z ${h.total} správ</p>` : ""}
+      ${h.messages.map(m => `<div class="msg ${m.role}"><div class="msg-who">${m.role === "user" ? "Ty" : "Claude"}
+        <span class="muted small">${esc(fmtTime(m.at))}</span></div>${m.text ? text(m.text) : ""}
+        ${(m.tools || []).length ? `<div class="msg-tools muted small">${m.tools.map(esc).join("<br>")}</div>` : ""}</div>`).join("")}</div>`;
+  }
+
+  function jobBlock(s) {
+    const j = jobs.get(s.id);
+    if (!j) return "";
+    const [label, cls] = JOB[j.status] || [j.status, ""];
+    const items = j.items.map(i => i.type === "tool"
+      ? `<div class="msg-tools muted small">${esc(i.text)}</div>` : text(i.text)).join("");
+    return `<div class="sess-job">
+      <div class="row gap"><b>Pokračovanie z webu</b><span class="pill ${cls}">${label}</span>
+        <span class="muted small">${esc(fmtTime(new Date(j.started_at * 1000).toISOString()))}${j.cost_usd != null ? ` · API ekvivalent $${j.cost_usd.toFixed(3)}` : ""}</span>
+        ${j.status === "running" ? `<button type="button" data-stop="${esc(s.id)}">Zastaviť</button>` : ""}</div>
+      <div class="msg user"><div class="msg-who">Ty</div>${text(j.prompt)}</div>
+      <div class="msg assistant"><div class="msg-who">Claude</div>${items || (j.status === "running" ? `<p class="muted small">Claude pracuje…</p>` : "")}</div>
+      ${j.permission_denials.length ? `<p class="note warn small">Odmietnuté nástroje (nie sú povolené v nastaveniach Claude Code):<br>${j.permission_denials.map(esc).join("<br>")}</p>` : ""}
+      ${j.error ? `<p class="note err small">${esc(j.error)}</p>` : ""}
+      ${j.result_session_id && j.result_session_id !== s.id ? `<p class="muted small">Claude Code pokračoval pod novým ID relácie <code>${esc(j.result_session_id)}</code>.</p>` : ""}
+    </div>`;
+  }
+
+  function resumeForm(s) {
+    if (!last.resume_enabled) return `<p class="muted small">Pokračovanie z webu je vypnuté (<code>ORCH_CLAUDE_RESUME=0</code>).</p>`;
+    const j = jobs.get(s.id);
+    if (!s.resumable) {
+      const why = j && j.status === "running" ? "Pokračovanie práve beží."
+        : s.process_running ? "Relácia je otvorená v Claude Code (terminál alebo appka). Pokračovať z webu sa dá, až keď ju tam zavrieš, aby do nej nezapisovali dva procesy naraz."
+        : "Relácia práve pracuje. Pokračovať sa dá, keď bude neaktívna.";
+      return `<p class="muted small">${why}</p>`;
+    }
+    const mode = modes.get(s.id) || "default";
+    return `<form class="sess-resume" data-id="${esc(s.id)}">
+      <textarea name="prompt" rows="3" placeholder="Nové zadanie pre túto reláciu…" required>${esc(drafts.get(s.id) || "")}</textarea>
+      <div class="row gap">
+        <label class="small">Povolenia
+          <select name="mode">
+            <option value="default" ${mode === "default" ? "selected" : ""}>podľa nastavení Claude Code</option>
+            <option value="acceptEdits" ${mode === "acceptEdits" ? "selected" : ""}>aj úpravy súborov bez pýtania</option>
+          </select></label>
+        <button type="submit" class="primary">Pokračovať</button>
+      </div>
+      <p class="muted small">Spustí na serveri <code>claude -p --resume</code> v priečinku <code>${esc(s.project_dir || "?")}</code>.
+        Nástroje, ktoré nemáš povolené v nastaveniach Claude Code, sa odmietnu (nikto sa nemá koho opýtať).</p>
+    </form>`;
+  }
+
   function row(s) {
     const [label, cls, hint] = STATE[s.state] || [s.state, "", ""];
     const heading = s.title || s.first_prompt || "(bez zadania)";
@@ -47,7 +110,8 @@ const Sessions = (() => {
         ${s.tokens ? `<dt>Tokeny</dt><dd>vstup ${s.tokens.input} · výstup ${s.tokens.output} · cache zápis ${s.tokens.cache_creation} · cache čítanie ${s.tokens.cache_read}</dd>` : ""}
         ${s.subagent_tokens ? `<dt>Podagenti</dt><dd>${s.subagent_tokens.total} tokenov spolu</dd>` : ""}
         <dt>ID relácie</dt><dd><code>${esc(s.id)}</code>${s.claude_version ? ` · Claude Code ${esc(s.claude_version)}` : ""}</dd>
-      </dl></td></tr>` : "";
+      </dl>
+      <h3 class="small">História</h3>${historyBlock(s)}${jobBlock(s)}${resumeForm(s)}</td></tr>` : "";
     return `<tr class="sess" data-id="${esc(s.id)}">
         <td><span class="pill ${cls}" title="${esc(hint)}">${label}</span></td>
         <td><b title="${esc(s.project_dir || "")}">${esc(s.project_name || "?")}</b>${s.git_branch ? `<div class="muted small">${esc(s.git_branch)}</div>` : ""}</td>
@@ -58,6 +122,10 @@ const Sessions = (() => {
   }
 
   function render(d) {
+    last = d;
+    // nepremazávať formulár, do ktorého práve píšeš
+    const a = document.activeElement;
+    if (a && root.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT")) return;
     if (d.disabled) {
       root.innerHTML = `<p class="muted">Prehľad relácií je vypnutý (<code>ORCH_CLAUDE_SESSIONS=0</code>).</p>`;
       return;
@@ -83,34 +151,116 @@ const Sessions = (() => {
     </div>`;
   }
 
+  async function loadHistory(id) {
+    try {
+      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/history?limit=40`);
+      const d = await r.json();
+      hist.set(id, r.ok ? d : { error: d.detail || `HTTP ${r.status}` });
+    } catch (e) { hist.set(id, { error: e.message }); }
+  }
+  async function loadJob(id) {
+    try {
+      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/resume`);
+      if (!r.ok) return;
+      const { job } = await r.json();
+      const prev = jobs.get(id);
+      if (job) jobs.set(id, job); else jobs.delete(id);
+      // po skončení pokračovania načítaj históriu znova (odpoveď je už v súbore relácie)
+      if (prev && prev.status === "running" && job && job.status !== "running") await loadHistory(id);
+    } catch (e) { /* skúsi sa pri ďalšom obnovení */ }
+  }
+
   async function refresh() {
     if (!root || root.hidden) return stop();
     try {
       const r = await api("/api/claude-sessions?limit=100");
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      render(await r.json());
+      const d = await r.json();
+      await Promise.all([...open].map(id => {
+        const s = d.sessions.find(x => x.id === id);
+        const need = [];
+        if (!hist.has(id)) need.push(loadHistory(id));
+        if (jobs.has(id) || (s && s.resume_status)) need.push(loadJob(id));
+        return Promise.all(need);
+      }));
+      render(d);
     } catch (e) {
       if (e.message !== "unauthorized") root.innerHTML = `<p class="err">Relácie sa nepodarilo načítať: ${esc(e.message)}</p>`;
     }
+    schedule();
   }
-  function stop() { clearInterval(timer); timer = null; }
+  // počas bežiaceho pokračovania obnovuj častejšie
+  function schedule() {
+    clearTimeout(timer);
+    if (!root || root.hidden) return;
+    const fast = [...jobs.values()].some(j => j.status === "running");
+    timer = setTimeout(refresh, fast ? 1500 : 5000);
+  }
+  function stop() { clearTimeout(timer); timer = null; }
+
+  async function submit(form) {
+    const id = form.dataset.id;
+    const prompt = form.prompt.value.trim();
+    if (!prompt) return;
+    const btn = form.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/claude-sessions/${encodeURIComponent(id)}/resume`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, permission_mode: form.mode.value }),
+      });
+      const d = await r.json();
+      if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return; }
+      jobs.set(id, d);
+      drafts.delete(id);
+      document.activeElement && document.activeElement.blur();
+    } catch (e) { alertBox(form, e.message); btn.disabled = false; return; }
+    refresh();
+  }
+  function alertBox(form, msg) {
+    let p = form.querySelector(".err");
+    if (!p) { p = document.createElement("p"); p.className = "err small"; form.append(p); }
+    p.textContent = msg;
+  }
 
   function show(el) {
     if (root !== el) {
       root = el;
-      el.addEventListener("click", e => {
+      el.addEventListener("click", async e => {
+        const stopBtn = e.target.closest("button[data-stop]");
+        if (stopBtn) {
+          stopBtn.disabled = true;
+          await api(`/api/claude-sessions/${encodeURIComponent(stopBtn.dataset.stop)}/resume/stop`, { method: "POST" }).catch(() => {});
+          return refresh();
+        }
         const tr = e.target.closest("tr.sess");
         if (!tr) return;
-        open.has(tr.dataset.id) ? open.delete(tr.dataset.id) : open.add(tr.dataset.id);
+        const id = tr.dataset.id;
+        if (open.has(id)) open.delete(id);
+        else { open.add(id); hist.delete(id); }
         refresh();
+      });
+      el.addEventListener("submit", e => {
+        const form = e.target.closest("form.sess-resume");
+        if (form) { e.preventDefault(); submit(form); }
+      });
+      el.addEventListener("input", e => {
+        const form = e.target.closest("form.sess-resume");
+        if (form && e.target.name === "prompt") drafts.set(form.dataset.id, e.target.value);
       });
       el.addEventListener("change", e => {
         if (e.target.name === "sess-filter") { filter = e.target.value; refresh(); }
+        const form = e.target.closest("form.sess-resume");
+        if (form && e.target.name === "mode") modes.set(form.dataset.id, e.target.value);
       });
+      // po opustení poľa doplň obnovenie, ktoré sa kvôli písaniu preskočilo
+      el.addEventListener("focusout", () => setTimeout(() => {
+        const a = document.activeElement;
+        if (last && !(a && el.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "SELECT"))) render(last);
+      }, 0));
     }
-    refresh();
     stop();
-    timer = setInterval(refresh, 5000);
+    refresh();
   }
   return { show, stop };
 })();

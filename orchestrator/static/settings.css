@@ -43,3 +43,11 @@ table.sessions tr.sess:hover { background: #8881; }
 table.sessions td { vertical-align: top; }
 table.sessions td.sess-title { max-width: 26rem; overflow-wrap: anywhere; }
 table.sessions tr.sess-detail td { background: #8880; border-bottom: 1px solid #8883; }
+.sess-hist { max-height: 28rem; overflow: auto; border: 1px solid #8883; border-radius: 9px; padding: .4rem .6rem; margin-bottom: .6rem; }
+.msg { padding: .35rem 0; border-bottom: 1px dashed #8882; } .msg:last-child { border-bottom: 0; }
+.msg-who { font-weight: 600; font-size: .85rem; } .msg.user .msg-who { color: var(--accent, #36c); }
+.msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-tools { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.sess-job { border: 1px solid #8883; border-radius: 9px; padding: .5rem .6rem; margin-bottom: .6rem; }
+form.sess-resume textarea { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem .6rem; resize: vertical; }
+form.sess-resume .row { align-items: center; margin-top: .4rem; }
