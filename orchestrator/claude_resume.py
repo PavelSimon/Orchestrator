@@ -168,6 +168,9 @@ class Job:
     result_session_id: str | None = None
     model_usage: dict | None = None
     duration_ms: int | None = None
+    # Štruktúrovaný výstup (konverzácie: rozhodnutie orchestrátora), JSON schéma ako text.
+    json_schema: str | None = None
+    structured_output: object = None
     proc: asyncio.subprocess.Process | None = None
     task: asyncio.Task | None = None
 
@@ -197,6 +200,7 @@ class Job:
             "result_session_id": self.result_session_id,
             "model_usage": self.model_usage,
             "duration_ms": self.duration_ms,
+            "structured_output": self.structured_output,
         }
 
     def feed(self, ev: dict) -> None:
@@ -220,6 +224,7 @@ class Job:
             self.model_usage = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else None
             self.duration_ms = ev.get("duration_ms") if isinstance(ev.get("duration_ms"), int) else None
             self.result_session_id = ev.get("session_id") or self.result_session_id
+            self.structured_output = ev.get("structured_output")
             for p in ev.get("permission_denials") or []:
                 if isinstance(p, dict):
                     self.permission_denials.append(_tool_summary(str(p.get("tool_name") or "?"), p.get("tool_input")))
@@ -227,14 +232,29 @@ class Job:
                 self.error = str(self.result or ev.get("subtype") or "neznáma chyba")[:2000]
 
 
-def build_cmd(sid: str | None, permission_mode: str) -> list[str]:
+def build_cmd(sid: str | None, permission_mode: str, json_schema: str | None = None) -> list[str]:
     """``sid`` None = nová relácia v priečinku procesu."""
     return [
         claude_bin(), "-p",
         *(["--resume", sid] if sid else []),
         "--output-format", "stream-json", "--verbose",
         "--permission-mode", permission_mode,
+        *(["--json-schema", json_schema] if json_schema else []),
     ]  # fmt: skip
+
+
+def _schema_text(json_schema: object) -> str | None:
+    """Schéma ako JSON text (príde ako dict zo servera alebo text); zlá schéma sa ignoruje."""
+    if not json_schema:
+        return None
+    if isinstance(json_schema, str):
+        try:
+            json_schema = json.loads(json_schema)
+        except ValueError:
+            return None
+    if not isinstance(json_schema, dict) or len(json.dumps(json_schema)) > 50_000:
+        return None
+    return json.dumps(json_schema, ensure_ascii=False)
 
 
 def _within(path: Path, roots: list[Path]) -> bool:
@@ -298,7 +318,7 @@ class ResumeManager:
             raise ResumeError(400, "Nepovolený režim povolení")
         return prompt
 
-    def start_new(self, cwd: str, prompt: str, permission_mode: str, roots: list[Path]) -> Job:
+    def start_new(self, cwd: str, prompt: str, permission_mode: str, roots: list[Path], json_schema: object = None) -> Job:
         """Nová relácia ``claude -p`` v priečinku ``cwd``, ktorý musí ležať v ``roots``."""
         prompt = self._check(prompt, permission_mode)
         if not roots:
@@ -313,7 +333,8 @@ class ResumeManager:
             raise ResumeError(403, "Priečinok nie je medzi povolenými priečinkami tohto počítača")
         if len(self.running()) >= MAX_JOBS:
             raise ResumeError(429, f"Naraz môžu bežať najviac {MAX_JOBS} úlohy")
-        job = Job(session_id="", prompt=prompt, permission_mode=permission_mode, cwd=str(path), kind="new")
+        job = Job(session_id="", prompt=prompt, permission_mode=permission_mode, cwd=str(path), kind="new",
+                  json_schema=_schema_text(json_schema))  # fmt: skip
         done = [j for j in self.new_jobs() if j.status != "running" and j.proc is None]
         for old in sorted(done, key=lambda j: j.started_at)[: max(0, len(done) - MAX_NEW_JOBS + 1)]:
             self.jobs.pop(old.key, None)
@@ -322,7 +343,7 @@ class ResumeManager:
         job.task = asyncio.create_task(self._run(job))
         return job
 
-    def start(self, sid: str, prompt: str, permission_mode: str = "default") -> Job:
+    def start(self, sid: str, prompt: str, permission_mode: str = "default", json_schema: object = None) -> Job:
         prompt = self._check(prompt, permission_mode)
         path = session_file(sid, self._root)
         if path is None:
@@ -336,7 +357,7 @@ class ResumeManager:
         cwd = session_cwd(path)
         if not cwd or not Path(cwd).is_dir():
             raise ResumeError(409, f"Priečinok projektu relácie neexistuje: {cwd or '?'}")
-        job = Job(session_id=sid, prompt=prompt, permission_mode=permission_mode, cwd=cwd)
+        job = Job(session_id=sid, prompt=prompt, permission_mode=permission_mode, cwd=cwd, json_schema=_schema_text(json_schema))
         self.jobs[sid] = job
         self._notify(job)
         job.task = asyncio.create_task(self._run(job))
@@ -357,7 +378,7 @@ class ResumeManager:
     async def _run(self, job: Job) -> None:
         try:
             job.proc = await asyncio.create_subprocess_exec(
-                *build_cmd(job.session_id or None, job.permission_mode),
+                *build_cmd(job.session_id or None, job.permission_mode, job.json_schema),
                 cwd=job.cwd,
                 env=cli_env(),
                 stdin=asyncio.subprocess.PIPE,

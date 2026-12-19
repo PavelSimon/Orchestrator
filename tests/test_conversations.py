@@ -324,3 +324,168 @@ def test_delete_removes_workdir_and_claude_session(tmp_path, monkeypatch):
     assert wd.is_dir()
     assert client.delete(f"/api/conversations/{cid}").status_code == 204
     assert not wd.exists() and not proj.exists() and other.is_dir()
+
+
+# --- konverzácia naviazaná na reláciu Claude Code ----------------------------
+
+SESS = "11111111-2222-3333-4444-555555555555"
+
+FAKE_SESSION_CLAUDE = """#!{py}
+import json, os, sys
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+with open({log!r}, "a") as f:
+    f.write(json.dumps({{"args": args, "cwd": os.getcwd(), "prompt": prompt}}) + "\\n")
+sid = args[args.index("--resume") + 1]
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": sid}}))
+print(json.dumps({{"type": "assistant", "message": {{"id": "m", "content": [
+    {{"type": "tool_use", "name": "Read", "input": {{"file_path": "/w/app.py"}}}}]}}}}))
+if "--json-schema" in args:
+    if "prelož" in prompt:
+        out = {{"route": "delegate", "reason": "Preklad zvládne lokálny model.",
+                "tasks": [{{"agent": "mock-a", "title": "Preklad", "instructions": "Prelož ahoj", "why": "lacné"}}]}}
+    else:
+        out = {{"route": "self", "reason": "Urobím sám.", "answer": "Upravil som app.py."}}
+    res = {{"type": "result", "is_error": False, "result": "", "structured_output": out, "session_id": sid}}
+else:
+    res = {{"type": "result", "is_error": False, "result": "Zapracované do súboru.", "session_id": sid}}
+print(json.dumps(res))
+"""
+
+
+@pytest.fixture
+def session_env(tmp_path, monkeypatch):
+    root = tmp_path / "claude" / "projects"
+    (root / "-work").mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    line = lambda **d: json.dumps(d) + "\n"  # noqa: E731
+    (root / "-work" / f"{SESS}.jsonl").write_text(
+        line(type="user", sessionId=SESS, cwd=str(work), timestamp="2026-12-19T10:00:00Z",
+             message={"role": "user", "content": "Staré zadanie"})
+        + line(type="assistant", sessionId=SESS, cwd=str(work), timestamp="2026-12-19T10:00:05Z",
+               message={"id": "a1", "role": "assistant", "content": [{"type": "text", "text": "Stará odpoveď"}]})
+    )  # fmt: skip
+    old = time.time() - 3600
+    os.utime(root / "-work" / f"{SESS}.jsonl", (old, old))
+    reg = tmp_path / "reg"
+    reg.mkdir()
+    log = tmp_path / "log.jsonl"
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text(FAKE_SESSION_CLAUDE.format(py=sys.executable, log=str(log)))
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("ORCH_CLAUDE_PROJECTS_DIR", str(root))
+    monkeypatch.setenv("ORCH_CLAUDE_SESSIONS_DIR", str(reg))
+    monkeypatch.setenv("ORCH_CLAUDE_BIN", str(fake))
+    monkeypatch.setenv("ORCH_CONVERSATIONS_DIR", str(tmp_path / "conv"))
+    monkeypatch.delenv("ORCH_CLAUDE_SESSIONS", raising=False)
+    monkeypatch.delenv("ORCH_CLAUDE_RESUME", raising=False)
+    app = create_app(planner=StaticPlanner(), agents=AgentRegistry([MockAgent("mock-a", delay=0)]),
+                     db_url=f"sqlite:///{tmp_path}/t.db", retry_delay=0, token="")  # fmt: skip
+    return {"app": app, "work": work, "log": log}
+
+
+def test_session_conversation_resumes_with_files_and_delegates(session_env):
+    with TestClient(session_env["app"]) as client:
+        body = {"session": {"node": "server", "sid": SESS}, "title": "Môj projekt", "message": "uprav app.py",
+                "permission_mode": "acceptEdits"}  # fmt: skip
+        c = client.post("/api/conversations", json=body).json()
+        cid = c["id"]
+        assert c["cc"] == {"node": "server", "session_id": SESS, "cwd": str(session_env["work"]), "permission_mode": "acceptEdits"}
+        c = wait_idle(client, cid)
+        assert roles(c) == ["user", "route", "assistant"]
+        route = c["messages_out"][1]["meta"]
+        assert route["route"] == "self" and route["tools"] == ["Read: /w/app.py"] and route["task_id"] is None
+        assert c["messages_out"][2]["content"] == "Upravil som app.py."
+
+        # druhá správa ide do tej istej konverzácie (aj z Relácií), deleguje a výsledok zapracuje relácia
+        again = client.post("/api/conversations", json={"session": {"node": "server", "sid": SESS},
+                                                         "message": "prelož ahoj"}).json()  # fmt: skip
+        assert again["id"] == cid
+        c = wait_idle(client, cid)
+        assert roles(c)[3:] == ["user", "route", "delegation", "assistant"]
+        assert c["messages_out"][-1]["content"] == "Zapracované do súboru."
+        assert c["messages_out"][-1]["meta"]["by"] == "claude-code"
+
+        # história relácie (pre zobrazenie pred konverzáciou)
+        h = client.get(f"/api/claude-sessions/{SESS}/history").json()
+        assert h["messages"][0]["text"] == "Staré zadanie"
+
+        tasks = client.get("/api/tasks").json()
+        conv_tasks = [t for t in tasks if (t["source"] or {}).get("type") == "conversation"]
+        sess_tasks = [t for t in tasks if (t["source"] or {}).get("type") == "claude_session"]
+        assert len(conv_tasks) == 1 and conv_tasks[0]["stages"][0]["subtasks"][0]["assigned_agent"] == "mock-a"
+        assert len(sess_tasks) == 3  # každé pokračovanie relácie je krok v Úlohách
+        assert sess_tasks[-1]["title"] == "uprav app.py"  # správa používateľa ide prvá
+
+    calls = [json.loads(x) for x in session_env["log"].read_text().splitlines()]
+    assert len(calls) == 3
+    assert all(c["cwd"] == str(session_env["work"]) and c["args"][:3] == ["-p", "--resume", SESS] for c in calls)
+    assert "acceptEdits" in calls[0]["args"] and "--json-schema" in calls[0]["args"]
+    assert "--json-schema" not in calls[2]["args"] and "[Výsledky delegovaných táskov:]" in calls[2]["prompt"]
+    assert calls[0]["prompt"].startswith("uprav app.py") and "Pokyny orchestrátora" in calls[0]["prompt"]
+
+
+def test_session_conversation_validation(session_env):
+    with TestClient(session_env["app"]) as client:
+        assert client.post("/api/conversations", json={"session": {"node": "nie-je"}}).status_code == 404
+        assert client.post("/api/conversations", json={"session": {"node": "server", "sid": SESS},
+                                                       "permission_mode": "bypassPermissions"}).status_code == 400  # fmt: skip
+        cid = client.post("/api/conversations", json={"session": {"node": "server", "sid": SESS}}).json()["id"]
+        assert client.patch(f"/api/conversations/{cid}", json={"permission_mode": "acceptEdits"}).json()["cc"]["permission_mode"] == "acceptEdits"
+        # nová relácia na serveri zatiaľ nie je (len na uzle)
+        r = client.post("/api/conversations", json={"session": {"node": "server", "cwd": str(session_env["work"])}})
+        assert r.status_code == 400 and "Node agentom" in r.json()["detail"]
+
+
+def test_decision_from_old_node_agent_text():
+    job = {"result": 'Rozhodol som.\n{"route": "delegate", "reason": "r", "tasks": [{"agent": "a", "title": "t", "instructions": "i"}]}'}
+    assert cv._decision_from_job(job).route == "delegate"
+    assert cv._decision_from_job({"result": "Len text"}).answer == "Len text"
+
+
+def test_session_conversation_on_node(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCH_CONVERSATIONS_DIR", str(tmp_path / "conv"))
+    app = create_app(planner=StaticPlanner(), agents=AgentRegistry([MockAgent("mock-a", delay=0)]),
+                     db_url=f"sqlite:///{tmp_path}/t.db", retry_delay=0, token="")  # fmt: skip
+    hub = app.state.nodes
+    calls = []
+
+    async def fake_call(node_id, kind, args, timeout=30):
+        import asyncio
+
+        calls.append((kind, dict(args)))
+        key = args.get("sid") or "new-1"
+        job = {"key": key, "status": "running", "items": [], "kind": "new" if kind == "run" else "resume"}
+
+        async def finish():
+            await asyncio.sleep(0.2)
+            hub.live(node_id).jobs[key] = {
+                **job, "status": "done", "result_session_id": "node-sid-1",
+                "structured_output": {"route": "self", "reason": "sám", "answer": "Hotovo na uzle."},
+            }  # fmt: skip
+
+        asyncio.get_running_loop().create_task(finish())
+        return job
+
+    hub.call = fake_call
+    with TestClient(app) as client:
+        node = client.post("/api/nodes/enroll", json={"hostname": "hermes.local"}).json()["node"]
+        c = client.post("/api/conversations", json={"session": {"node": node["id"], "cwd": "/home/hermes/p"},
+                                                     "message": "začni"}).json()  # fmt: skip
+        c = wait_idle(client, c["id"], timeout=10)
+        assert c["messages_out"][-1]["content"] == "Hotovo na uzle."
+        assert c["cc"]["session_id"] == "node-sid-1"  # nová relácia dostala ID
+        client.post(f"/api/conversations/{c['id']}/messages", json={"text": "ďalej"})
+        wait_idle(client, c["id"], timeout=10)
+    assert calls[0][0] == "run" and calls[0][1]["cwd"] == "/home/hermes/p" and calls[0][1]["json_schema"]["type"] == "object"
+    assert calls[1][0] == "resume" and calls[1][1]["sid"] == "node-sid-1"
+
+
+def test_resume_cmd_with_schema():
+    from orchestrator import claude_resume as cr
+
+    cmd = cr.build_cmd("sid", "default", cr._schema_text({"type": "object"}))
+    assert cmd[cmd.index("--json-schema") + 1] == '{"type": "object"}'
+    assert "--json-schema" not in cr.build_cmd("sid", "default", cr._schema_text("nie je json"))

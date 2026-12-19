@@ -81,24 +81,29 @@ const Sessions = (() => {
   function resumeForm(s) {
     if (!last.resume_enabled) return `<p class="muted small">Pokračovanie z webu je vypnuté (<code>ORCH_CLAUDE_RESUME=0</code>).</p>`;
     const j = jobs.get(s.id);
+    const title = s.title || s.first_prompt || s.project_name || "";
     if (!s.resumable) {
-      const why = j && j.status === "running" ? "Pokračovanie práve beží."
-        : s.process_running ? "Relácia je otvorená v Claude Code (terminál alebo appka). Pokračovať z webu sa dá, až keď ju tam zavrieš, aby do nej nezapisovali dva procesy naraz."
-        : "Relácia práve pracuje. Pokračovať sa dá, keď bude neaktívna.";
-      return `<p class="muted small">${why}</p>`;
+      const why = j && j.status === "running" ? "Relácia práve pracuje (pokračovanie z webu)."
+        : s.process_running ? "Relácia je otvorená v Claude Code (terminál alebo appka). Písať do nej z webu sa dá, až keď ju tam zavrieš, aby do nej nezapisovali dva procesy naraz."
+        : "Relácia práve pracuje. Písať do nej sa dá, keď bude neaktívna.";
+      return `<p class="muted small">${why}</p>
+        <form class="sess-resume" data-id="${esc(s.id)}" data-title="${esc(title)}" data-cwd="${esc(s.project_dir || "")}"><input type="hidden" name="prompt" value="">
+          <input type="hidden" name="mode" value="default"><button type="submit">Otvoriť ako konverzáciu</button></form>`;
     }
     const mode = modes.get(s.id) || "default";
-    return `<form class="sess-resume" data-id="${esc(s.id)}">
-      <textarea name="prompt" rows="3" placeholder="Nové zadanie pre túto reláciu…" required>${esc(drafts.get(s.id) || "")}</textarea>
+    return `<form class="sess-resume" data-id="${esc(s.id)}" data-title="${esc(title)}" data-cwd="${esc(s.project_dir || "")}">
+      <textarea name="prompt" rows="3" placeholder="Správa pre túto reláciu (nepovinné – prázdne len otvorí konverzáciu)…">${esc(drafts.get(s.id) || "")}</textarea>
       <div class="row gap">
         <label class="small">Povolenia
           <select name="mode">
             <option value="default" ${mode === "default" ? "selected" : ""}>podľa nastavení Claude Code</option>
             <option value="acceptEdits" ${mode === "acceptEdits" ? "selected" : ""}>aj úpravy súborov bez pýtania</option>
           </select></label>
-        <button type="submit" class="primary">Pokračovať</button>
+        <button type="submit" class="primary">Pokračovať v konverzácii</button>
       </div>
-      <p class="muted small">Spustí ${where()} <code>claude -p --resume</code> v priečinku <code>${esc(s.project_dir || "?")}</code>.
+      <p class="muted small">Otvorí trvalú konverzáciu naviazanú na túto reláciu. Každá správa spustí ${where()}
+        <code>claude -p --resume</code> v priečinku <code>${esc(s.project_dir || "?")}</code>, relácia si pamätá všetko doterajšie
+        a jednoduchšie časti práce môže zadať lacnejším modelom (pravidlá v Nastaveniach).
         Nástroje, ktoré nemáš povolené v nastaveniach Claude Code, sa odmietnu (nikto sa nemá koho opýtať).</p>
     </form>`;
   }
@@ -167,9 +172,9 @@ const Sessions = (() => {
                 <option value="default" ${runDraft.mode === "default" ? "selected" : ""}>podľa nastavení Claude Code</option>
                 <option value="acceptEdits" ${runDraft.mode === "acceptEdits" ? "selected" : ""}>aj úpravy súborov bez pýtania</option>
               </select></label>
-            <button type="submit" class="primary" ${n.online ? "" : "disabled"}>Spustiť</button>
+            <button type="submit" class="primary" ${n.online ? "" : "disabled"}>Začať konverzáciu</button>
           </div>
-          <p class="muted small">Spustí na ${esc(n.hostname || "počítači")} <code>claude -p</code> v zvolenom priečinku. Povolené sú len priečinky
+          <p class="muted small">Otvorí trvalú konverzáciu: prvá správa spustí na ${esc(n.hostname || "počítači")} <code>claude -p</code> v zvolenom priečinku, ďalšie v nej pokračujú. Povolené sú len priečinky
             ${dirs.map(x => `<code>${esc(x)}</code>`).join(", ")} a ich podpriečinky.</p>
         </form>`;
     return `<div class="panel"><h2>Nová relácia na ${esc(n.hostname || "počítači")}</h2>${form}${runs.map(runJob).join("")}</div>`;
@@ -271,39 +276,31 @@ const Sessions = (() => {
   }
   function stop() { clearTimeout(timer); timer = null; }
 
+  // Pokračovanie relácie aj nová relácia sa otvárajú ako trvalá konverzácia (stránka Konverzácie).
+  async function openConversation(form, session, message, mode, title) {
+    const btn = form.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/conversations", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session, message, permission_mode: mode, title }),
+      });
+      const d = await r.json();
+      if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return false; }
+      location.hash = `#/konverzacie/${encodeURIComponent(d.id)}`;
+      return true;
+    } catch (e) { alertBox(form, e.message); btn.disabled = false; return false; }
+  }
   async function submit(form) {
     const id = form.dataset.id;
     const prompt = form.prompt.value.trim();
-    if (!prompt) return;
-    const btn = form.querySelector("button[type=submit]");
-    btn.disabled = true;
-    try {
-      const r = await api(`${base()}/claude-sessions/${encodeURIComponent(id)}/resume`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, permission_mode: form.mode.value }),
-      });
-      const d = await r.json();
-      if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return; }
-      jobs.set(id, d);
-      drafts.delete(id);
-      document.activeElement && document.activeElement.blur();
-    } catch (e) { alertBox(form, e.message); btn.disabled = false; return; }
-    refresh();
+    if (await openConversation(form, { node: node || "server", sid: id, cwd: form.dataset.cwd || null }, prompt, form.mode.value, form.dataset.title)) drafts.delete(id);
   }
   async function submitRun(form) {
-    const body = { cwd: form.cwd.value.trim(), prompt: form.prompt.value.trim(), permission_mode: form.mode.value };
-    if (!body.cwd || !body.prompt) return;
-    const btn = form.querySelector("button[type=submit]");
-    btn.disabled = true;
-    try {
-      const r = await api(`${base()}/runs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      const d = await r.json();
-      if (!r.ok) { alertBox(form, d.detail || `HTTP ${r.status}`); btn.disabled = false; return; }
-      runs = [d, ...runs.filter(j => j.key !== d.key)];
-      runDraft = { cwd: body.cwd, prompt: "", mode: body.permission_mode };
-      document.activeElement && document.activeElement.blur();
-    } catch (e) { alertBox(form, e.message); btn.disabled = false; return; }
-    refresh();
+    const cwd = form.cwd.value.trim(), prompt = form.prompt.value.trim();
+    if (!cwd || !prompt) return;
+    if (await openConversation(form, { node, cwd }, prompt, form.mode.value, prompt.split("\n")[0].slice(0, 80)))
+      runDraft = { cwd, prompt: "", mode: form.mode.value };
   }
   function alertBox(form, msg) {
     let p = form.querySelector(".err");
