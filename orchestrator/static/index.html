@@ -23,6 +23,7 @@
   details.runs { margin-top: .3rem; font-size: .85rem; } details.runs summary { cursor: pointer; color: var(--muted); }
   .agent { color: var(--muted); font-size: .85rem; }
   .err { color: var(--fail); }
+  .times { color: var(--muted); font-size: .8rem; margin-top: .2rem; font-variant-numeric: tabular-nums; }
   nav.top { display: flex; align-items: baseline; gap: 1.2rem; margin-bottom: .2rem; }
   nav.top h1 { margin: 0; margin-right: auto; }
   nav.top a { color: inherit; text-decoration: none; padding: .2rem .1rem; border-bottom: 2px solid transparent; }
@@ -89,6 +90,38 @@ function runsBlock(st) {
     `<div class="err">#${r.attempt} ${esc(r.agent)}: [${esc(r.error.kind)}] ${esc(r.error.message)}</div>`).join("")}</details>`;
 }
 
+// Dátum a čas v miestnom čase prehliadača: dnes len čas, inak aj dátum.
+function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso), now = new Date();
+  const time = d.toLocaleTimeString("sk", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return `dnes ${time}`;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return `včera ${time}`;
+  const opts = { day: "numeric", month: "numeric", ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}) };
+  return `${d.toLocaleDateString("sk", opts)} ${time}`;
+}
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ${s % 60} s`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+function taskTimes(t) {
+  const start = new Date(t.created_at);
+  const parts = [`<time datetime="${esc(t.created_at)}" title="${esc(start.toLocaleString("sk"))}">zadané ${fmtTime(t.created_at)}</time>`];
+  if (t.finished_at) {
+    const end = new Date(t.finished_at);
+    const label = t.status === "completed" ? "hotovo" : "skončené";
+    parts.push(`<time datetime="${esc(t.finished_at)}" title="${esc(end.toLocaleString("sk"))}">${label} ${fmtTime(t.finished_at)}</time>`);
+    parts.push(`trvanie ${fmtDuration(end - start)}`);
+  } else {
+    parts.push(`beží ${fmtDuration(Date.now() - start)}`);
+  }
+  return `<div class="times">${parts.join(" · ")}</div>`;
+}
+
 function renderTask(t) {
   const isOpen = !collapsed.has(t.id);
   const stages = t.stages.map(s => `
@@ -103,7 +136,7 @@ function renderTask(t) {
     </div>`).join("");
   return `<div class="task">
     <header data-id="${t.id}"><div><b>${esc(t.title)}</b>
-      <div class="agent">${esc(t.result_summary || t.prompt)}</div></div>${badge(t.status)}</header>
+      <div class="agent">${esc(t.result_summary || t.prompt)}</div>${taskTimes(t)}</div>${badge(t.status)}</header>
     ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
     ${isOpen ? stages : ""}
   </div>`;

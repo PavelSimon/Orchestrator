@@ -178,3 +178,9 @@ def test_login_without_cli_or_display(client, fake_cli, monkeypatch):
     assert r.status_code == 409
     assert r.json()["detail"]["command"] == "claude auth login"
     assert client.post("/api/cli/nope/login").status_code == 404
+
+
+def test_task_times_are_utc_with_zone(client):
+    client.post("/api/tasks", json={"prompt": "x"})
+    t = client.get("/api/tasks").json()[0]
+    assert t["created_at"].endswith("Z") or t["created_at"].endswith("+00:00")
