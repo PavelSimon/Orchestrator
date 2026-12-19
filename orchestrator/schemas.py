@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+def _as_utc(v: datetime) -> datetime:
+    # SQLite vracia časy bez zóny; ukladáme ich v UTC, tak im zónu doplníme,
+    # aby ich prehliadač správne previedol na miestny čas.
+    return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
+
+
+UtcDateTime = Annotated[datetime, AfterValidator(_as_utc)]
 
 # --- Výstup plánovača (čo vráti Claude) ---------------------------------
 
@@ -50,7 +60,7 @@ class NodeOut(_Out):
     gpu: dict | None
     runtimes: dict | None
     agent_version: str | None
-    last_seen_at: datetime
+    last_seen_at: UtcDateTime
 
 
 class NodeHeartbeat(BaseModel):
@@ -72,8 +82,8 @@ class RunOut(_Out):
     output_text: str | None
     usage: dict | None
     error: dict | None
-    started_at: datetime | None
-    finished_at: datetime | None
+    started_at: UtcDateTime | None
+    finished_at: UtcDateTime | None
 
 
 class SubtaskOut(_Out):
@@ -108,7 +118,7 @@ class TaskOut(_Out):
     planner: str | None
     result_summary: str | None
     error: str | None
-    created_at: datetime
-    finished_at: datetime | None
+    created_at: UtcDateTime
+    finished_at: UtcDateTime | None
     stages: list[StageOut]
 
