@@ -138,6 +138,11 @@ ktoré nie sú povolené v `settings.json` Claude Code, sa odmietnu a web ich vy
 režim *acceptEdits* (úpravy súborov bez pýtania). Vypnutie: `ORCH_CLAUDE_RESUME=0`, časový
 limit `ORCH_CLAUDE_RESUME_TIMEOUT` (predvolene 3600 s).
 
+Každé pokračovanie (na serveri aj na počítači s Node agentom) a každá nová relácia na uzle
+sa zapíše aj ako **úloha** na stránku Úlohy a na Dashboard: stav, čas, počítač, odpoveď,
+tokeny (počítajú sa aj do Štatistík) a odkaz `#/relacie/<server|id uzla>/<id relácie>`
+späť na reláciu (`orchestrator/session_tasks.py`).
+
 ### Ďalšie počítače v LAN (Node agent)
 
 Relácie Claude Code na inom počítači (napr. `hermes.local`) uvidíš a ovládaš cez **Node

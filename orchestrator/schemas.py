@@ -128,5 +128,6 @@ class TaskOut(_Out):
     created_at: UtcDateTime
     finished_at: UtcDateTime | None
     planner_usage: dict | None = None
+    source: dict | None = None  # napr. relácia Claude Code (session_tasks.py)
     stages: list[StageOut]
 

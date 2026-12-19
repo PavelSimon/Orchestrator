@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import logging
 import secrets
 import tarfile
 import time
@@ -60,8 +61,10 @@ class NodeLive:
 
 
 class NodeHub:
-    def __init__(self) -> None:
+    def __init__(self, on_jobs=None) -> None:
         self.nodes: dict[str, NodeLive] = {}
+        # Volá sa s (node_id, [stav úlohy]) pri každom hlásení úloh z uzla (zápis do Úloh).
+        self.on_jobs = on_jobs
 
     def live(self, node_id: str) -> NodeLive:
         return self.nodes.setdefault(node_id, NodeLive())
@@ -91,6 +94,14 @@ class NodeHub:
         if isinstance(jobs, list):
             n = self.seen(node_id)
             n.jobs = {str(j.get("key") or j.get("session_id")): j for j in jobs if isinstance(j, dict)}
+            self.notify(node_id, list(n.jobs.values()))
+
+    def notify(self, node_id: str, jobs: list[dict]) -> None:
+        if self.on_jobs:
+            try:
+                self.on_jobs(node_id, jobs)
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).exception("on_jobs zlyhal")
 
     def public(self, node_id: str) -> dict:
         """Stav uzla pre web (bez relácií)."""

@@ -153,6 +153,17 @@ def test_enroll_and_agent_flow(env, server, monkeypatch):
                 await asyncio.sleep(0.1)
             assert jobs[0]["status"] == "done" and jobs[0]["result_session_id"].startswith("9999")
 
+            # obe spustenia sú aj medzi úlohami, s počítačom a odkazom na reláciu
+            tasks = await asyncio.to_thread(api, base, "GET", "/api/tasks")
+            cc = [t for t in tasks if (t.get("source") or {}).get("type") == "claude_session"]
+            assert sorted(t["title"] for t in cc) == ["Nová", "Ďalej"]
+            assert all(t["status"] == "completed" and t["source"]["node_id"] == node_id for t in cc)
+            assert all(t["source"]["hostname"] == "hermes.local" for t in cc)
+            resumed = next(t for t in cc if t["title"] == "Ďalej")
+            assert resumed["source"]["session_id"] == SID and resumed["source"]["kind"] == "resume"
+            run = resumed["stages"][0]["subtasks"][0]["runs"][0]
+            assert run["node_id"] == node_id and "Ok: Ďalej" in run["output_text"]
+
             calls = [json.loads(x) for x in env["log"].read_text().splitlines() if x]
             assert calls[0]["args"][:3] == ["-p", "--resume", SID] and calls[0]["cwd"] == str(env["work"])
             assert "--resume" not in calls[1]["args"] and calls[1]["cwd"] == str(env["work"] / "sub")
