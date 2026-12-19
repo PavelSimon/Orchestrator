@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from .agents import CLAUDE_MODEL, AgentInfo
-from .models import Plan, PlannedStage, PlannedSubtask
+from .schemas import Plan, PlannedStage, PlannedSubtask
 
 PLANNER_SYSTEM = """Si plánovač v orchestrátore AI agentov.
 Dostaneš úlohu a zoznam dostupných agentov. Rozdeľ úlohu na etapy (stages),
@@ -13,12 +13,16 @@ ktoré idú za sebou, a každú etapu na tásky (subtasks), ktoré môžu beža�
 paralelne. Každý task priraď presne jednému agentovi zo zoznamu – vyber toho,
 ktorý sa naň najlepšie hodí (lokálne modely na jednoduché alebo súkromné veci,
 silnejšie modely na náročné uvažovanie). Použi len názvy agentov zo zoznamu.
+Ku každému tásku uveď požadované schopnosti (required_capabilities), napr.
+code, long_context, fast, local_only (citlivé dáta, ktoré nesmú opustiť LAN).
 Drž plán malý: zvyčajne 2 až 4 etapy, 1 až 4 tásky na etapu.
 Názvy a popisy píš v jazyku zadania."""
 
 
 def _agents_block(agents: list[AgentInfo]) -> str:
-    return "\n".join(f"- {a.name}: {a.description}" for a in agents)
+    return "\n".join(
+        f"- {a.name}: {a.description} (uzol {a.node}; schopnosti: {', '.join(a.capabilities) or '-'})" for a in agents
+    )
 
 
 class Planner(ABC):
@@ -66,22 +70,26 @@ class StaticPlanner(Planner):
             return names[i % len(names)]
 
         return Plan(
+            title=prompt[:60],
             summary=f"Šablónový plán (bez AI) pre: {prompt[:80]}",
             stages=[
                 PlannedStage(
                     title="Analýza",
-                    subtasks=[PlannedSubtask(title="Rozbor zadania", description=prompt, agent=pick(0))],
+                    goal="Pochopiť zadanie",
+                    subtasks=[PlannedSubtask(title="Rozbor zadania", instructions=prompt, agent=pick(0))],
                 ),
                 PlannedStage(
                     title="Realizácia",
+                    goal="Urobiť prácu",
                     subtasks=[
-                        PlannedSubtask(title="Časť A", description="Prvá polovica práce", agent=pick(0)),
-                        PlannedSubtask(title="Časť B", description="Druhá polovica práce", agent=pick(1)),
+                        PlannedSubtask(title="Časť A", instructions="Prvá polovica práce", agent=pick(0)),
+                        PlannedSubtask(title="Časť B", instructions="Druhá polovica práce", agent=pick(1)),
                     ],
                 ),
                 PlannedStage(
                     title="Kontrola",
-                    subtasks=[PlannedSubtask(title="Revízia výsledkov", description="Skontroluj výstupy", agent=pick(0))],
+                    goal="Overiť výsledky",
+                    subtasks=[PlannedSubtask(title="Revízia výsledkov", instructions="Skontroluj výstupy", agent=pick(0))],
                 ),
             ],
         )
