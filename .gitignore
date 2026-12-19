@@ -224,3 +224,16 @@ __marimo__/
 
 # Orchestrator lokálna databáza
 orchestrator.db*
+
+# Orchestrator – lokálne, osobné súbory (nikdy necommitovať)
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+logs/
+deploy/macos/*.plist
+!deploy/macos/*.plist.template

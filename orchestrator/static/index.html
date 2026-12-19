@@ -37,6 +37,25 @@
 <div id="tasks"></div>
 
 <script>
+// Prístupový token (ORCH_API_TOKEN) sa drží len v tomto prehliadači (localStorage).
+// Dá sa odovzdať aj odkazom http://server:8000/#token=... – časť za # sa na server neposiela.
+const TOKEN_KEY = "orch-token";
+if (location.hash.startsWith("#token=")) {
+  localStorage.setItem(TOKEN_KEY, decodeURIComponent(location.hash.slice(7)));
+  history.replaceState(null, "", location.pathname);
+}
+async function api(path, opts = {}) {
+  const t = localStorage.getItem(TOKEN_KEY);
+  const headers = { ...(opts.headers || {}), ...(t ? { Authorization: `Bearer ${t}` } : {}) };
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) {
+    const nt = prompt("Server vyžaduje prístupový token (ORCH_API_TOKEN):");
+    if (nt) { localStorage.setItem(TOKEN_KEY, nt.trim()); return api(path, opts); }
+    throw new Error("unauthorized");
+  }
+  return r;
+}
+
 const LABEL = { draft: "nová", pending: "čaká", planning: "plánuje", queued: "vo fronte", running: "beží",
   completed: "hotovo", succeeded: "hotovo", failed: "zlyhalo", cancelled: "zrušené", skipped: "preskočené" };
 let NODES = {};
@@ -78,7 +97,7 @@ function renderTask(t) {
 
 async function refresh() {
   try {
-    const tasks = await (await fetch("/api/tasks")).json();
+    const tasks = await (await api("/api/tasks")).json();
     document.getElementById("tasks").innerHTML = tasks.length ? tasks.map(renderTask).join("") : "<p class='meta'>Zatiaľ žiadne úlohy.</p>";
   } catch (e) { /* server dočasne nedostupný */ }
 }
@@ -95,19 +114,18 @@ document.getElementById("form").addEventListener("submit", async e => {
   const el = document.getElementById("prompt");
   const prompt = el.value.trim();
   if (!prompt) return;
-  await fetch("/api/tasks", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt }) });
+  await api("/api/tasks", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt }) });
   el.value = "";
   refresh();
 });
 
-Promise.all([fetch("/api/info").then(r => r.json()), fetch("/api/nodes").then(r => r.json())]).then(([i, nodes]) => {
+api("/api/info").then(r => r.json()).then(async i => [i, await (await api("/api/nodes")).json()]).then(([i, nodes]) => {
   NODES = Object.fromEntries(nodes.map(n => [n.id, n.hostname]));
   document.getElementById("info").textContent =
     `Plánovač: ${i.planner} · Agenti: ${i.agents.join(", ")} · Uzly: ${nodes.map(n => `${n.hostname} (${n.role})`).join(", ")}`;
   refresh();
-});
-refresh();
-setInterval(refresh, 1500);
+  setInterval(refresh, 1500);
+}).catch(() => { document.getElementById("info").textContent = "Bez prístupu – obnov stránku a zadaj token."; });
 </script>
 </body>
 </html>

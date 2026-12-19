@@ -17,34 +17,78 @@ Node) a ADR 0001; stav sa ukladá do **SQLite**.
 
 ```bash
 uv venv && uv pip install -e ".[dev]"     # alebo: pip install -e ".[dev]"
-python -m orchestrator                    # http://<server>:8000  (počúva na 0.0.0.0)
+cp .env.example .env                      # osobná konfigurácia, git ju ignoruje
+python -m orchestrator                    # http://127.0.0.1:8000
 ```
 
-Databáza je `orchestrator.db` v aktuálnom priečinku (zmena cez `ORCH_DB_URL`,
-napr. `sqlite:////var/lib/orchestrator/orch.db`).
+Všetko osobné (token, kľúče, adresy strojov, zoznam modelov, cesta k databáze)
+patrí do `.env`. Premenné prostredia majú prednosť; iný súbor zvolíš cez `ORCH_ENV_FILE`.
 
-Bez kľúčov beží v **offline režime**: šablónový plánovač + dvaja testovací agenti
-(`mock-a`, `mock-b`). Takto si overíš UI a tok bez nákladov.
+Bez Claude a Ollamy beží v **offline režime**: šablónový plánovač + dvaja testovací
+agenti (`mock-a`, `mock-b`). Takto si overíš UI a tok bez nákladov.
+
+### Prístup z LAN
+
+Predvolene server počúva len na `127.0.0.1`. Pre ostatné stroje v sieti nastav v `.env`:
+
+```bash
+ORCH_HOST=0.0.0.0
+ORCH_API_TOKEN=<python3 -c 'import secrets; print(secrets.token_urlsafe(32))'>
+```
+
+Bez tokenu server na inej adrese ako localhost odmietne štart (výnimka len cez
+`ORCH_ALLOW_NO_AUTH=1`). Webová stránka si token vypýta raz a uloží ho v prehliadači;
+dá sa poslať aj odkazom `http://<server>:8000/#token=...` (časť za `#` neodchádza na server).
+API volania posielajú hlavičku `Authorization: Bearer <token>`.
 
 ### Claude
 
-```bash
-ant auth login            # alebo: export ANTHROPIC_API_KEY=...
-ORCH_USE_CLAUDE=1 python -m orchestrator    # pri ant auth login
-```
+`ORCH_CLAUDE_BACKEND` vyberá, ako sa volá Claude:
+
+| Hodnota | Čo robí | Platí sa |
+|---|---|---|
+| `cli` | spúšťa prihlásené `claude` CLI (Claude Code) v režime `claude -p` | tvoje predplatné |
+| `api` | Claude API cez SDK, potrebuje `ANTHROPIC_API_KEY` | podľa spotreby |
+| `off` | bez Claude | – |
+
+Pri `cli` sa raz prihlás sám: `claude auth login`. Orchestrátor používa len oficiálne,
+nemodifikované CLI a prihlasovacie údaje nikdy nečíta ani neukladá. CLI spúšťa izolovane:
+prázdny dočasný priečinok, žiadne nástroje (`--tools ""`), žiadne MCP servery ani
+používateľské nastavenia, bez ukladania relácie, zadanie cez stdin a s minimálnym
+prostredím, v ktorom chýbajú kľúče aj token servera. Telemetria, hlásenie chýb a
+automatické aktualizácie CLI sú vypnuté (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`).
 
 Plánovač aj agent používajú `claude-opus-5-5` (zmena cez `ORCH_CLAUDE_MODEL`).
-Je zapnutý serverový *fallback*: ak Claude požiadavku odmietne, API ju zopakuje
-na záložnom modeli.
 
 ### Lokálne modely v LAN (Ollama)
 
 ```bash
-ORCH_OLLAMA_URL=http://mac.local:11434 ORCH_OLLAMA_MODELS=llama3.2,qwen2.5-coder python -m orchestrator
+ORCH_OLLAMA_URL=http://localhost:11434
+ORCH_OLLAMA_MODELS=llama3.2,qwen2.5-coder     # alebo "auto"
 ```
 
-Každý model sa zaregistruje ako agent `ollama:<model>` a plánovač mu môže
-prideľovať tásky.
+Každý model sa zaregistruje ako agent `ollama:<model>`. `auto` vezme všetky lokálne
+chatovacie modely. Modely `:cloud` (bežia na ollama.com, zadanie by opustilo LAN)
+sa vynechávajú, kým nenastavíš `ORCH_OLLAMA_ALLOW_CLOUD=1`.
+
+### Trvalý beh na macOS (launchd)
+
+```bash
+scripts/install-launchd.sh             # nainštaluje a spustí službu (LaunchAgent)
+scripts/install-launchd.sh uninstall   # zastaví a odstráni
+```
+
+Skript vytvorí `~/Library/LaunchAgents/local.orchestrator.plist` zo šablóny
+`deploy/macos/orchestrator.plist.template` a logy píše do `~/Library/Logs/Orchestrator/`.
+Služba beží pod tvojím účtom, preto vidí prihlásenie `claude` CLI; po reštarte Macu
+sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak má bežať hneď).
+
+### Súkromie
+
+- Orchestrátor sám neposiela žiadnu telemetriu. Von idú len volania providerov,
+  ktoré zapneš (Claude CLI/API, Ollama na adrese, ktorú zadáš).
+- `/docs` (Swagger načítava JavaScript z CDN) je vypnuté; zapne ho `ORCH_API_DOCS=1`.
+- Databáza, `.env`, logy a vygenerovaný plist sú v `.gitignore`.
 
 ## API
 
@@ -61,11 +105,13 @@ prideľovať tásky.
 
 ## Štruktúra
 
+- `orchestrator/config.py` – načítanie `.env`, token, bezpečné predvolby
+- `orchestrator/claude_cli.py` – izolované volanie prihláseného `claude` CLI
 - `orchestrator/models.py` – tabuľky Task, Stage, Subtask, Run, RunEvent, Node a ich stavy
 - `orchestrator/schemas.py` – výstup plánovača a odpovede API
 - `orchestrator/db.py` – SQLite (WAL) cez SQLAlchemy 2
-- `orchestrator/planner.py` – `ClaudePlanner` (štruktúrovaný výstup), `StaticPlanner` (offline)
-- `orchestrator/agents.py` – `ClaudeAgent`, `OllamaAgent`, `MockAgent`, normalizované chyby
+- `orchestrator/planner.py` – `ClaudePlanner` / `ClaudeCLIPlanner` (štruktúrovaný výstup), `StaticPlanner` (offline)
+- `orchestrator/agents.py` – `ClaudeAgent`, `ClaudeCLIAgent`, `OllamaAgent`, `MockAgent`, normalizované chyby
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),
   každý pokus je samostatný Run, opakovanie až 3× s exponenciálnym odkladom
