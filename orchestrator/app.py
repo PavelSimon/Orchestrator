@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
@@ -21,6 +21,7 @@ from sqlalchemy import select
 from . import cli_tools, stats
 from . import claude_resume, claude_sessions, cli_tools, conversations, node_hub, session_tasks
 from . import settings as cfgmod
+from .auth import COOKIE, LoginConfig, LoginThrottle
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings, local_hostname
 from .config import api_token, env_flag
 from .db import default_db_url, init_db, make_engine
@@ -72,6 +73,25 @@ class MessageIn(BaseModel):
     text: str
 
 
+class LoginIn(BaseModel):
+    user: str = ""
+    password: str = ""
+
+
+# Bez prihlásenia dostupné: prihlasovacia stránka, statické súbory (verejný kód z repa)
+# a inštalátor Node agenta.
+PUBLIC_PATHS = {"/login", "/api/login", "/api/logout"}
+PUBLIC_PREFIXES = ("/static/", "/node/")
+
+
+def _same_origin(request: Request) -> bool:
+    """Ochrana pred CSRF pre volania overené cookie: Origin musí byť tento server."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return request.headers.get("sec-fetch-site", "same-origin") in {"same-origin", "none"}
+    return origin.split("://", 1)[-1].rstrip("/") == request.headers.get("host", "")
+
+
 def _protect_sqlite_file(url: str) -> None:
     """Databáza obsahuje aj API kľúče zadané z webu – len pre vlastníka (0600)."""
     if url.startswith("sqlite:///") and ":memory:" not in url:
@@ -90,11 +110,14 @@ def create_app(
     db_url: str | None = None,
     retry_delay: float = 2.0,
     token: str | None = None,
+    login: LoginConfig | None = None,
     conv_router=None,  # noqa: ANN001 – (Settings, executors) -> Router; pre testy
 ) -> FastAPI:
     # Ak sú planner/agents odovzdané (testy), nastavenia ich neprepisujú.
     fixed_planner, fixed_agents = planner, agents
     token = token if token is not None else api_token()
+    login = login if login is not None else LoginConfig.from_env()
+    throttle = LoginThrottle()
     db_url = db_url or default_db_url()
     sessions = init_db(make_engine(db_url))
     _protect_sqlite_file(db_url)
@@ -270,10 +293,19 @@ def create_app(
                 return JSONResponse({"detail": "Neplatný token uzla"}, status_code=401)
             request.state.node_id = node_id
             return await call_next(request)
-        if token and path.startswith("/api/"):
+        public = path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES)
+        user = login.session_user(request.cookies.get(COOKIE)) if login else None
+        request.state.user = user
+        if not public and path.startswith("/api/") and (token or login):
             got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-            if not secrets.compare_digest(got.encode(), token.encode()):
-                return JSONResponse({"detail": "Chýba alebo nesedí prístupový token"}, status_code=401)
+            bearer_ok = bool(token and got and secrets.compare_digest(got.encode(), token.encode()))
+            if not bearer_ok and not user:
+                msg = "Treba sa prihlásiť" if login else "Chýba alebo nesedí prístupový token"
+                return JSONResponse({"detail": msg, "login": bool(login)}, status_code=401)
+            if not bearer_ok and request.method not in {"GET", "HEAD", "OPTIONS"} and not _same_origin(request):
+                return JSONResponse({"detail": "Požiadavka z inej stránky bola odmietnutá"}, status_code=403)
+        elif path == "/" and login and not user:
+            return RedirectResponse("/login", status_code=303)
         resp = await call_next(request)
         # Stránka a jej skripty sa po nasadení novej verzie musia načítať nanovo
         # (prehliadač ich smie mať v cache, ale pred použitím sa opýta servera).
@@ -287,9 +319,46 @@ def create_app(
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.get("/login", include_in_schema=False)
+    async def login_page(request: Request) -> Response:
+        if not login or request.state.user:
+            return RedirectResponse("/", status_code=303)
+        resp = FileResponse(STATIC / "login.html")
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.post("/api/login")
+    async def do_login(body: LoginIn, request: Request) -> Response:
+        if not login:
+            raise HTTPException(404, "Prihlásenie nie je zapnuté (python -m orchestrator set-password)")
+        if not _same_origin(request):
+            raise HTTPException(403, "Požiadavka z inej stránky bola odmietnutá")
+        ip = request.client.host if request.client else "?"
+        if throttle.blocked(ip):
+            raise HTTPException(429, "Priveľa neúspešných pokusov, skús to o pár minút")
+        ok = await asyncio.to_thread(login.check_credentials, body.user, body.password)
+        if not ok:
+            throttle.fail(ip)
+            await asyncio.sleep(0.5)
+            raise HTTPException(401, "Nesprávne meno alebo heslo")
+        throttle.reset(ip)
+        resp = JSONResponse({"ok": True, "user": login.user})
+        https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie(COOKIE, login.issue(), max_age=login.max_age, httponly=True, samesite="lax", secure=https, path="/")
+        return resp
+
+    @app.post("/api/logout")
+    async def do_logout() -> Response:
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE, path="/")
+        return resp
+
     @app.get("/api/info")
-    async def info() -> dict:
-        return {"planner": type(orch.planner).__name__, "agents": orch.agents.names(), "auth": bool(token)}
+    async def info(request: Request) -> dict:
+        return {
+            "planner": type(orch.planner).__name__, "agents": orch.agents.names(), "auth": bool(token or login),
+            "user": getattr(request.state, "user", None), "login": bool(login),
+        }
 
     @app.get("/api/agents")
     async def list_agents() -> list[dict]:
@@ -333,6 +402,7 @@ def create_app(
                 "host": os.getenv("ORCH_HOST", "127.0.0.1"),
                 "port": int(os.getenv("ORCH_PORT", "8000")),
                 "token": bool(token),
+                "login_user": login.user if login else None,
                 "env_file": str(Path(env_file).expanduser().resolve()),
                 "env_file_exists": Path(env_file).expanduser().is_file(),
                 "db": db_url,
