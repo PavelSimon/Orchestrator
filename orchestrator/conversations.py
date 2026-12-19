@@ -482,8 +482,16 @@ class ConversationManager:
                     .order_by(ConversationMessage.seq.desc())
                     .limit(1)
                 )
+                prompt = s.scalar(
+                    select(ConversationMessage.content)
+                    .where(ConversationMessage.conversation_id == c.id, ConversationMessage.role == "user")
+                    .order_by(ConversationMessage.seq.desc())
+                    .limit(1)
+                )
                 out.append({**self._conv_out(c), "messages": counts.get(c.id, 0),
-                            "preview": (last.content[:160] if last else "")})  # fmt: skip
+                            "preview": (last.content[:160] if last else ""),
+                            # posledný prompt používateľa (do výpisu „server / názov / prompt“)
+                            "prompt": " ".join((prompt or "").split())[:160]})  # fmt: skip
             return sorted(out, key=lambda c: c["last_message_at"] or c["created_at"], reverse=True)
 
     def get(self, cid: str, after: int = 0) -> dict:
