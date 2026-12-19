@@ -142,6 +142,8 @@ Poznámky:
 
 **Neskôr (mimo MVP):** Ak bude treba údaje, ktoré API Ollamy nedá (vyťaženie GPU, teplota, voľná VRAM mimo Ollamy) alebo správa iných runtime, pridáme malý Node agent (Python daemon) s párovaním ako pri zariadeniach.
 
+**Doplnené 2026-12-19:** Node agent pribudol pre **relácie Claude Code na ďalších počítačoch** (Pavel ho chce na `hermes.local` a `dealan.local`). Python, len štandardná knižnica, odchádzajúce HTTP so serverom (heartbeat + long-poll príkazov), token uzla vytvorený na stránke Nastavenia (server ukladá len SHA-256). Spúšťa nemodifikované, lokálne prihlásené `claude` (`-p --resume`, nová relácia len v povolených priečinkoch). Úlohy z plánovača sa na uzly zatiaľ neposielajú. TLS a párovanie cez QR ostávajú na neskôr.
+
 **[OTÁZKA]** Ktoré stroje v LAN majú GPU a aké? Beží už na nich Ollama?
 
 ### 3.5 Klienti

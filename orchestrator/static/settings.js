@@ -8,6 +8,8 @@ const Settings = (() => {
   let hosts = [];         // rozpracovaný zoznam Ollama hostov
   const probes = {};      // url -> výsledok /api/ollama/probe
   const notes = {};       // sekcia -> {text, kind}
+  let nodes = [];         // odpoveď GET /api/nodes
+  let enrolled = null;    // {hostname, token} – token sa ukáže len raz
 
   const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
   const SRC = { web: "uložené z webu", env: "z .env", default: "predvolené" };
@@ -33,7 +35,8 @@ const Settings = (() => {
   };
 
   async function load() {
-    [data, cli] = await Promise.all([api("/api/settings").then(json), api("/api/cli").then(json)]);
+    [data, cli, nodes] = await Promise.all([api("/api/settings").then(json), api("/api/cli").then(json),
+      api("/api/nodes").then(json).catch(() => [])]);
     hosts = structuredClone(data.values.ollama_hosts);
   }
 
@@ -226,12 +229,66 @@ const Settings = (() => {
     </section>`;
   }
 
+  // Adresa servera, ako ju uvidí iný počítač v LAN (nie localhost).
+  function serverUrl() {
+    if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(location.hostname)) return location.origin;
+    const h = data.server.hostname;
+    return `http://${h.includes(".") ? h : h + ".local"}:${data.server.port}`;
+  }
+  const installCmd = (tok) => `curl -fsSL ${serverUrl()}/node/install.sh | sh -s -- ${serverUrl()} ${tok}`;
+
+  function nodeRow(n) {
+    const l = n.live || {};
+    const state = !n.paired ? ["bez agenta", ""] : l.online ? ["online", "good"] : l.connected ? ["offline", "bad"] : ["čaká na agenta", "warn"];
+    const facts = [
+      n.os && n.os !== "unknown" && esc(n.os),
+      n.agent_version && `agent ${esc(n.agent_version)}`,
+      l.claude && (l.claude.version ? `Claude Code ${esc(l.claude.version)}` : "claude nenájdené"),
+      l.sessions_total != null && `${l.sessions_total} relácií${l.sessions_active ? `, ${l.sessions_active} pracuje` : ""}`,
+      n.paired && n.last_seen_at && l.connected && `naposledy ${esc(fmtTime(n.last_seen_at))}`,
+    ].filter(Boolean).join(" · ");
+    return `<tr><td><b>${esc(n.hostname)}</b>${n.role === "server" ? ` <span class="muted small">(server)</span>` : ""}</td>
+      <td><span class="pill ${state[1]}">${state[0]}</span></td>
+      <td class="small">${facts || `<span class="muted">–</span>`}
+        ${l.workdirs && l.workdirs.length ? `<div class="muted small">nové relácie v: ${l.workdirs.map(w => `<code>${esc(w)}</code>`).join(", ")}</div>` : ""}</td>
+      <td>${n.role === "server" ? "" : n.paired
+        ? `<button class="ghost" data-action="node-enroll" data-host="${esc(n.hostname)}" title="Vytvorí nový token; starý prestane platiť">Nový token</button>
+           <button class="ghost" data-action="node-unpair" data-id="${esc(n.id)}">Odpojiť</button>`
+        : `<button data-action="node-enroll" data-host="${esc(n.hostname)}">Pridať agenta</button>`}</td></tr>`;
+  }
+
+  function sectionNodes() {
+    const e = enrolled;
+    return `<section class="panel" id="s-nodes">
+      <h2>Počítače v LAN (Node agent)</h2>
+      <p class="muted">Node agent na inom počítači ohlási jeho relácie Claude Code a spustí na ňom <code>claude</code> priamo pri jeho súboroch
+        (stránka Relácie, prepínač počítača). Agent sa sám pripája na tento server, na počítači neotvára žiadny port a dáta posiela len sem.
+        Claude Code musí byť na počítači nainštalované a prihlásené (<code>claude auth login</code>).</p>
+      ${nodes.length ? `<table class="agents"><thead><tr><th>Počítač</th><th>Stav</th><th>Podrobnosti</th><th></th></tr></thead>
+        <tbody>${nodes.map(nodeRow).join("")}</tbody></table>` : ""}
+      <div class="row gap">
+        <input id="new-node" placeholder="napr. hermes.local" autocomplete="off" spellcheck="false">
+        <button data-action="node-enroll">Pridať počítač</button>
+      </div>
+      ${e ? `<div class="note">Na počítači <b>${esc(e.hostname)}</b> spusti v Termináli pod účtom, kde je prihlásené <code>claude</code>
+          (macOS aj Linux, token sa ukazuje len teraz):
+          <pre class="errlog" id="node-cmd">${esc(installCmd(e.token))}</pre>
+          <button data-action="node-copy">Kopírovať príkaz</button>
+          <div class="muted small">Inštalátor nájde Python 3.11+, uloží konfiguráciu do <code>~/.config/orchestrator-node/env</code>
+          a spustí agenta ako službu. Nové relácie sú predvolene povolené v domovskom priečinku; zúžiš ich v tom súbore (<code>ORCH_NODE_WORKDIRS</code>).
+          Aktualizácia agenta: ten istý príkaz bez tokenu.</div></div>` : ""}
+      ${noteHtml("s-nodes")}
+    </section>`;
+  }
+
+  async function loadNodes() { nodes = await api("/api/nodes").then(json); }
+
   function render() {
     if (!root || !data) return;
     const y = window.scrollY;
     root.innerHTML = `<div class="settings">
       ${data.fixed ? `<div class="note warn">Server beží s pevne zadanými agentmi (test), zmeny agentov sa neprejavia.</div>` : ""}
-      ${sectionCli()}${sectionClaude()}${sectionOllama()}${sectionAgents()}${sectionProviders()}${sectionRun()}${sectionServer()}
+      ${sectionCli()}${sectionClaude()}${sectionOllama()}${sectionAgents()}${sectionNodes()}${sectionProviders()}${sectionRun()}${sectionServer()}
     </div>`;
     window.scrollTo(0, y);
   }
@@ -318,6 +375,32 @@ const Settings = (() => {
     if (act === "host-undo") { hosts = structuredClone(data.values.ollama_hosts); return render(); }
     if (act === "host-probe") return probe(Number(b.dataset.i));
     if (act === "save-ollama") return save("s-ollama", { ollama_hosts: hosts, ollama_allow_cloud: fieldValue("ollama_allow_cloud") });
+    if (act === "node-enroll") {
+      const input = root.querySelector("#new-node");
+      const hostname = (b.dataset.host || input.value).trim();
+      if (!hostname) return note("s-nodes", "Zadaj meno počítača, napr. hermes.local.", "err");
+      if (b.dataset.host && !confirm(`Vytvoriť nový token pre ${hostname}? Agent so starým tokenom sa odpojí, kým ho nepreinštaluješ.`)) return;
+      try {
+        const r = await json(await api("/api/nodes/enroll", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostname }) }));
+        enrolled = { hostname: r.node.hostname, token: r.token };
+        delete notes["s-nodes"];
+        await loadNodes();
+        render();
+      } catch (err) { note("s-nodes", err.message, "err"); }
+      return;
+    }
+    if (act === "node-unpair") {
+      if (!confirm("Odpojiť agenta? Jeho token prestane platiť.")) return;
+      try { await json(await api(`/api/nodes/${b.dataset.id}/token`, { method: "DELETE" })); await loadNodes(); note("s-nodes", "Agent odpojený."); }
+      catch (err) { note("s-nodes", err.message, "err"); }
+      return;
+    }
+    if (act === "node-copy") {
+      const text = root.querySelector("#node-cmd").textContent;
+      try { await navigator.clipboard.writeText(text); note("s-nodes", "Príkaz skopírovaný."); }
+      catch { note("s-nodes", "Kopírovanie nefunguje (HTTP bez https). Označ príkaz a skopíruj ho ručne.", "warn"); }
+      return;
+    }
     if (act === "forget-token") { localStorage.removeItem(TOKEN_KEY); location.reload(); }
   }
 

@@ -138,6 +138,42 @@ ktoré nie sú povolené v `settings.json` Claude Code, sa odmietnu a web ich vy
 režim *acceptEdits* (úpravy súborov bez pýtania). Vypnutie: `ORCH_CLAUDE_RESUME=0`, časový
 limit `ORCH_CLAUDE_RESUME_TIMEOUT` (predvolene 3600 s).
 
+### Ďalšie počítače v LAN (Node agent)
+
+Relácie Claude Code na inom počítači (napr. `hermes.local`) uvidíš a ovládaš cez **Node
+agenta**: malý proces na tom počítači, ktorý sa sám pripája na server (len odchádzajúce
+HTTP, na počítači sa neotvára žiadny port), každých 10 s ohlási svoje relácie a cez dlhé
+dotazovanie preberá príkazy. Na stránke Relácie je potom prepínač počítača; na uzle sa
+dá pokračovať v neaktívnej relácii (`claude -p --resume`) a spustiť novú reláciu
+(`claude -p`) v povolenom priečinku. Claude Code na uzle beží **nemodifikované a prihlásené
+lokálne** (`claude auth login` na tom počítači), agent tokeny Claude nečíta.
+
+1. Na serveri: **Nastavenia > Počítače v LAN**, zadaj meno počítača a *Pridať počítač*.
+   Ukáže sa (len raz) token a príkaz.
+2. Na počítači, pod účtom s prihláseným `claude` (macOS aj Linux):
+   ```bash
+   curl -fsSL http://mac.local:8000/node/install.sh | sh -s -- http://mac.local:8000 <TOKEN>
+   ```
+   Inštalátor nájde Python 3.11+ (prípadne cez `uv`), stiahne zo servera moduly agenta
+   (len štandardná knižnica, žiadny pip) do `~/.local/share/orchestrator-node`, zapíše
+   `~/.config/orchestrator-node/env` (práva 600), overí spojenie a spustí službu
+   (macOS LaunchAgent `local.orchestrator-node`, Linux `systemd --user`).
+   Aktualizácia: ten istý príkaz bez tokenu. Odinštalovanie: `... | sh -s -- uninstall`.
+
+Konfigurácia agenta (`~/.config/orchestrator-node/env`):
+
+| Premenná | Význam |
+|---|---|
+| `ORCH_SERVER_URL`, `ORCH_NODE_TOKEN` | server a token uzla |
+| `ORCH_NODE_WORKDIRS` | priečinky pre nové relácie (oddelené `:`), predvolene domovský; `-` nové relácie zakáže |
+| `ORCH_CLAUDE_BIN` | cesta k `claude` (inštalátor ju doplní) |
+| `ORCH_NODE_NAME` | zobrazované meno (predvolene hostname) |
+| `ORCH_NODE_ALLOW_REMOTE` | `1` povolí server mimo LAN; inak agent odmietne adresu, ktorá nie je súkromná |
+
+Server drží relácie a úlohy uzlov len v pamäti; do databázy ide iba záznam uzla a SHA-256
+tokenu. *Odpojiť* v Nastaveniach token zneplatní. Spojenie je zatiaľ HTTP v LAN (TLS a
+párovanie cez QR podľa ADR 0001 prídu neskôr).
+
 ### Trvalý beh na macOS (launchd)
 
 ```bash
@@ -180,6 +216,12 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `POST` | `/api/claude-sessions/{id}/resume` | `{"prompt", "permission_mode"}` pokračuje v neaktívnej relácii |
 | `GET` | `/api/claude-sessions/{id}/resume` | stav a výstup posledného pokračovania |
 | `POST` | `/api/claude-sessions/{id}/resume/stop` | zastaví bežiace pokračovanie |
+| `POST` | `/api/nodes/enroll` | `{"hostname"}` vytvorí token Node agenta (ukáže sa raz) |
+| `DELETE` | `/api/nodes/{id}/token` | odpojí Node agenta (zneplatní token) |
+| `GET` | `/api/nodes/{id}/claude-sessions` … | to isté ako `/api/claude-sessions…`, ale na uzle (história, resume, stop) |
+| `GET` / `POST` | `/api/nodes/{id}/runs` | nové relácie na uzle / `{"cwd", "prompt", "permission_mode"}` spustí novú |
+| `POST` | `/api/agent/heartbeat`, `/api/agent/jobs`, `GET /api/agent/commands` | len pre Node agenta (token uzla) |
+| `GET` | `/node/install.sh`, `/node/agent.tar.gz` | inštalátor a moduly agenta (verejný kód, bez tajomstiev) |
 | `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/relacie` = Relácie, `#/nastavenia` = Nastavenia |
 
 ## Štruktúra
@@ -197,6 +239,8 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/claude_sessions.py` – prehľad relácií Claude Code, `claude_resume.py` – história a pokračovanie
 - `orchestrator/claude_sessions.py` – prehľad lokálnych relácií Claude Code (`~/.claude/projects`)
 - `orchestrator/nodes.py` – register uzlov
+- `orchestrator/node_hub.py` – spojenie s Node agentmi (tokeny, príkazy, stav v pamäti)
+- `orchestrator/node_agent.py` – Node agent (len štandardná knižnica), `node_install.sh` – jeho inštalátor
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),
   každý pokus je samostatný Run, opakovanie až 3× s exponenciálnym odkladom
 - `orchestrator/app.py` – FastAPI server

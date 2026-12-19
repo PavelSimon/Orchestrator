@@ -49,5 +49,7 @@ table.sessions tr.sess-detail td { background: #8880; border-bottom: 1px solid #
 .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg-tools { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
 .sess-job { border: 1px solid #8883; border-radius: 9px; padding: .5rem .6rem; margin-bottom: .6rem; }
-form.sess-resume textarea { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem .6rem; resize: vertical; }
-form.sess-resume .row { align-items: center; margin-top: .4rem; }
+form.sess-resume textarea, form.sess-new textarea, form.sess-new input[name=cwd] { width: 100%; box-sizing: border-box; font: inherit; padding: .5rem .6rem; resize: vertical; }
+form.sess-new textarea { margin-top: .4rem; }
+.sess-nodes { margin-bottom: .6rem; flex-wrap: wrap; }
+form.sess-resume .row, form.sess-new .row { align-items: center; margin-top: .4rem; }

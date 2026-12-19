@@ -63,6 +63,11 @@ class NodeOut(_Out):
     runtimes: dict | None
     agent_version: str | None
     last_seen_at: UtcDateTime
+    paired: bool = False  # má token Node agenta
+
+
+class NodeEnroll(BaseModel):
+    hostname: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class NodeHeartbeat(BaseModel):
