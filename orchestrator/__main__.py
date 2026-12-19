@@ -35,6 +35,8 @@ def main() -> None:
             "spúšťať úlohy na tvoj účet. Nastav token (napr. `python -c 'import secrets;"
             "print(secrets.token_urlsafe(32))'`) alebo ORCH_ALLOW_NO_AUTH=1."
         )
+    # Skutočná adresa pre stránku Nastavenia (môže prísť aj z argumentov).
+    os.environ["ORCH_HOST"], os.environ["ORCH_PORT"] = args.host, str(args.port)
     uvicorn.run(create_app(), host=args.host, port=args.port, server_header=False)
 
 

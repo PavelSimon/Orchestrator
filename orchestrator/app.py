@@ -1,19 +1,28 @@
-"""HTTP server: REST API + jednoduchá stavová stránka."""
+"""HTTP server: REST API, stránka úloh a stránka Nastavenia."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 import secrets
+import socket
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
-from .agents import AgentRegistry, claude_backend, registry_from_env
+from . import cli_tools
+from . import settings as cfgmod
+from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
 from .config import api_token, env_flag
-from .db import init_db, make_engine
+from .db import default_db_url, init_db, make_engine
 from .engine import Orchestrator
 from .models import Node, RunEvent, Task
 from .nodes import upsert_node
@@ -21,6 +30,23 @@ from .planner import ClaudeCLIPlanner, ClaudePlanner, Planner, StaticPlanner
 from .schemas import NodeHeartbeat, NodeOut, TaskCreate, TaskOut
 
 STATIC = Path(__file__).parent / "static"
+log = logging.getLogger("orchestrator")
+
+
+class SecretIn(BaseModel):
+    value: str = ""
+
+
+def _protect_sqlite_file(url: str) -> None:
+    """Databáza obsahuje aj API kľúče zadané z webu – len pre vlastníka (0600)."""
+    if url.startswith("sqlite:///") and ":memory:" not in url:
+        p = Path(url.removeprefix("sqlite:///"))
+        for f in (p, p.with_name(p.name + "-wal"), p.with_name(p.name + "-shm")):
+            try:
+                if f.exists():
+                    os.chmod(f, 0o600)
+            except OSError:
+                pass
 
 
 def create_app(
@@ -30,13 +56,46 @@ def create_app(
     retry_delay: float = 2.0,
     token: str | None = None,
 ) -> FastAPI:
-    agents = agents or registry_from_env()
-    if planner is None:
-        backend = claude_backend()
-        planner = {"cli": ClaudeCLIPlanner, "api": ClaudePlanner}.get(backend or "", StaticPlanner)()
+    # Ak sú planner/agents odovzdané (testy), nastavenia ich neprepisujú.
+    fixed_planner, fixed_agents = planner, agents
     token = token if token is not None else api_token()
+    db_url = db_url or default_db_url()
     sessions = init_db(make_engine(db_url))
-    orch = Orchestrator(planner, agents, sessions, retry_delay=retry_delay)
+    _protect_sqlite_file(db_url)
+    candidates: list[Agent] = []
+
+    def build() -> tuple[cfgmod.Settings, list[Agent], AgentRegistry, Planner]:
+        with sessions() as s:
+            cfg, _ = cfgmod.effective(s)
+            key = cfgmod.get_secret(s, "anthropic_api_key")
+        try:
+            cands = [] if fixed_agents else candidates_from_settings(cfg, key)
+        except Exception:  # noqa: BLE001 – zlé nastavenie nesmie zhodiť server
+            log.exception("Agentov sa nepodarilo zostaviť z nastavení")
+            cands = []
+        reg = fixed_agents or active_registry(cands, cfg.disabled_agents)
+        pl = fixed_planner
+        if pl is None:
+            try:
+                if cfg.claude_backend == "cli":
+                    pl = ClaudeCLIPlanner(cfg.claude_model, timeout=cfg.claude_timeout)
+                elif cfg.claude_backend == "api":
+                    pl = ClaudePlanner(cfg.claude_model, api_key=key)
+            except Exception:  # noqa: BLE001
+                log.exception("Plánovač sa nepodarilo vytvoriť, použijem šablónový")
+            pl = pl or StaticPlanner()
+        return cfg, cands, reg, pl
+
+    cfg0, cands0, reg0, planner0 = build()
+    candidates[:] = cands0
+    orch = Orchestrator(
+        planner0, reg0, sessions, retry_delay=retry_delay, max_parallel=cfg0.max_parallel, max_attempts=cfg0.max_attempts
+    )
+
+    async def reload() -> None:
+        cfg, cands, reg, pl = await asyncio.to_thread(build)
+        candidates[:] = cands
+        await asyncio.to_thread(orch.reconfigure, pl, reg, cfg.max_parallel, cfg.max_attempts)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -69,13 +128,137 @@ def create_app(
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
 
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
     @app.get("/api/info")
     async def info() -> dict:
-        return {"planner": type(planner).__name__, "agents": agents.names(), "auth": bool(token)}
+        return {"planner": type(orch.planner).__name__, "agents": orch.agents.names(), "auth": bool(token)}
 
     @app.get("/api/agents")
     async def list_agents() -> list[dict]:
-        return [asdict(a) for a in agents.infos()]
+        return [asdict(a) for a in orch.agents.infos()]
+
+    # --- Nastavenia ------------------------------------------------------
+
+    def settings_view() -> dict:
+        with sessions() as s:
+            cfg, sources = cfgmod.effective(s)
+            secret_state = cfgmod.secret_status(s)
+        active = set(orch.agents.names())
+        known = {a.name: a for a in candidates}
+        for a in orch.agents._agents.values():  # noqa: SLF001
+            known.setdefault(a.name, a)
+        agent_rows = [
+            {**asdict(a.info()), "enabled": a.name in active, "disabled_by_user": a.name in cfg.disabled_agents}
+            for a in known.values()
+        ]
+        env_file = os.getenv("ORCH_ENV_FILE") or ".env"
+        return {
+            "values": cfg.model_dump(mode="json"),
+            "sources": sources,
+            "env": cfgmod.env_defaults(),
+            "secrets": secret_state,
+            "agents": agent_rows,
+            "planner": type(orch.planner).__name__,
+            "fixed": fixed_agents is not None,
+            "server": {
+                "hostname": os.getenv("ORCH_HOSTNAME") or socket.gethostname(),
+                "host": os.getenv("ORCH_HOST", "127.0.0.1"),
+                "port": int(os.getenv("ORCH_PORT", "8000")),
+                "token": bool(token),
+                "env_file": str(Path(env_file).expanduser().resolve()),
+                "env_file_exists": Path(env_file).expanduser().is_file(),
+                "db": db_url,
+                "api_docs": env_flag("ORCH_API_DOCS"),
+            },
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict:
+        return settings_view()
+
+    @app.put("/api/settings")
+    async def put_settings(patch: cfgmod.SettingsPatch) -> dict:
+        with sessions() as s:
+            cfg, _ = cfgmod.effective(s)
+            try:  # over celý výsledok skôr, než sa niečo uloží
+                cfgmod.Settings.model_validate({**cfg.model_dump(), **patch.model_dump(exclude_none=True)})
+            except ValidationError as e:
+                raise HTTPException(422, e.errors(include_url=False, include_context=False)) from e
+            cfgmod.save(s, patch)
+        await reload()
+        return settings_view()
+
+    @app.delete("/api/settings/{key}")
+    async def reset_setting(key: str) -> dict:
+        if key not in cfgmod.Settings.model_fields:
+            raise HTTPException(404, "Neznáme nastavenie")
+        with sessions() as s:
+            cfgmod.reset(s, key)
+        await reload()
+        return settings_view()
+
+    @app.put("/api/secrets/{name}")
+    async def put_secret(name: str, body: SecretIn) -> dict:
+        if name not in cfgmod.SECRETS:
+            raise HTTPException(404, "Neznámy kľúč")
+        with sessions() as s:
+            cfgmod.set_secret(s, name, body.value)
+        _protect_sqlite_file(db_url)
+        await reload()
+        return settings_view()
+
+    @app.get("/api/ollama/probe")
+    async def ollama_probe(url: str) -> dict:
+        """Otestuje Ollama host a vráti jeho modely (aj cloud/embedding, s príznakom)."""
+        try:
+            url = cfgmod.OllamaHost(url=url).url
+        except ValidationError as e:
+            raise HTTPException(422, "Neplatná URL") from e
+        try:
+            async with httpx.AsyncClient(timeout=5) as c:
+                r = await c.get(f"{url}/api/tags")
+                r.raise_for_status()
+                v = await c.get(f"{url}/api/version")
+                version = v.json().get("version") if v.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as e:
+            return {"ok": False, "url": url, "error": str(e) or type(e).__name__, "models": []}
+        models = [
+            {
+                "name": m.get("name", ""),
+                "size": m.get("size"),
+                "parameter_size": (m.get("details") or {}).get("parameter_size"),
+                "cloud": _is_cloud_model(m.get("name", ""), m),
+                "embedding": _is_embedding_model(m.get("name", ""), m),
+            }
+            for m in r.json().get("models", [])
+            if m.get("name")
+        ]
+        return {"ok": True, "url": url, "version": version, "models": models}
+
+    # --- CLI nástroje predplatného (claude, codex, gemini) -----------------
+
+    @app.get("/api/cli")
+    async def cli_status() -> list[dict]:
+        return await cli_tools.all_status()
+
+    @app.get("/api/cli/{name}")
+    async def cli_status_one(name: str) -> dict:
+        if name not in cli_tools.TOOLS:
+            raise HTTPException(404, "Neznámy nástroj")
+        return await cli_tools.tool_status(name)
+
+    @app.post("/api/cli/{name}/login")
+    async def cli_login(name: str) -> dict:
+        """Otvorí na serveri Terminál s oficiálnym prihlásením (napr. `claude auth login`)."""
+        if name not in cli_tools.TOOLS:
+            raise HTTPException(404, "Neznámy nástroj")
+        try:
+            return cli_tools.launch_login(name)
+        except cli_tools.LoginLaunchError as e:
+            tool = cli_tools.TOOLS[name]
+            cmd = " ".join([name, *tool.login_args])
+            raise HTTPException(409, {"message": str(e), "command": cmd}) from e
 
     @app.get("/api/nodes")
     async def list_nodes() -> list[NodeOut]:

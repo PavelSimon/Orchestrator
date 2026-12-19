@@ -45,11 +45,14 @@ class Orchestrator:
         sessions: sessionmaker,
         max_parallel: int = 4,
         retry_delay: float = 2.0,
+        max_attempts: int = 3,
     ):
         self.planner = planner
         self.agents = agents
         self.sessions = sessions
         self.retry_delay = retry_delay
+        self.max_parallel = max_parallel
+        self.max_attempts = max_attempts
         self.node_ids: dict[str, str] = {}
         self._sem = asyncio.Semaphore(max_parallel)
         self._bg: set[asyncio.Task] = set()
@@ -83,6 +86,19 @@ class Orchestrator:
             )
         )
         s.commit()
+
+    def reconfigure(
+        self, planner: Planner, agents: AgentRegistry, max_parallel: int | None = None, max_attempts: int | None = None
+    ) -> None:
+        """Použije nové nastavenia. Bežiace tásky dobehnú s agentom, ktorého už majú."""
+        self.planner, self.agents = planner, agents
+        if max_attempts is not None:
+            self.max_attempts = max_attempts
+        if max_parallel is not None and max_parallel != self.max_parallel:
+            self.max_parallel = max_parallel
+            self._sem = asyncio.Semaphore(max_parallel)
+        with self.sessions() as s:
+            self.node_ids = register_known_nodes(s, agents)
 
     async def wait_idle(self) -> None:
         while self._bg:
@@ -143,6 +159,7 @@ class Orchestrator:
                         instructions=pt.instructions,
                         assigned_agent=agent,
                         required_capabilities=pt.required_capabilities,
+                        max_attempts=self.max_attempts,
                     )
                 )
             task.stages.append(stage)

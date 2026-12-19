@@ -23,18 +23,32 @@
   details.runs { margin-top: .3rem; font-size: .85rem; } details.runs summary { cursor: pointer; color: var(--muted); }
   .agent { color: var(--muted); font-size: .85rem; }
   .err { color: var(--fail); }
+  nav.top { display: flex; align-items: baseline; gap: 1.2rem; margin-bottom: .2rem; }
+  nav.top h1 { margin: 0; margin-right: auto; }
+  nav.top a { color: inherit; text-decoration: none; padding: .2rem .1rem; border-bottom: 2px solid transparent; }
+  nav.top a.active { border-bottom-color: currentColor; font-weight: 600; }
+  .view[hidden] { display: none; }
 </style>
+<link rel="stylesheet" href="/static/settings.css">
 </head>
 <body>
-<h1>Orchestrátor</h1>
+<nav class="top">
+  <h1>Orchestrátor</h1>
+  <a href="#/" data-view="tasks">Úlohy</a>
+  <a href="#/nastavenia" data-view="settings">Nastavenia</a>
+</nav>
 <div class="meta" id="info">načítavam…</div>
 
+<section class="view" id="view-tasks">
 <form id="form">
   <textarea id="prompt" placeholder="Zadaj úlohu, napr. Navrhni REST API pre evidenciu kníh a napíš k nemu testy." required></textarea>
   <button type="submit">Spustiť</button>
 </form>
 
 <div id="tasks"></div>
+</section>
+
+<section class="view" id="view-settings" hidden></section>
 
 <script>
 // Prístupový token (ORCH_API_TOKEN) sa drží len v tomto prehliadači (localStorage).
@@ -119,13 +133,31 @@ document.getElementById("form").addEventListener("submit", async e => {
   refresh();
 });
 
-api("/api/info").then(r => r.json()).then(async i => [i, await (await api("/api/nodes")).json()]).then(([i, nodes]) => {
+async function loadInfo() {
+  const i = await (await api("/api/info")).json();
+  const nodes = await (await api("/api/nodes")).json();
   NODES = Object.fromEntries(nodes.map(n => [n.id, n.hostname]));
   document.getElementById("info").textContent =
     `Plánovač: ${i.planner} · Agenti: ${i.agents.join(", ")} · Uzly: ${nodes.map(n => `${n.hostname} (${n.role})`).join(", ")}`;
+}
+
+// Jednoduché smerovanie podľa #: #/ = úlohy, #/nastavenia = nastavenia.
+function route() {
+  const view = location.hash.startsWith("#/nastavenia") ? "settings" : "tasks";
+  document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
+  document.getElementById("view-tasks").hidden = view !== "tasks";
+  document.getElementById("view-settings").hidden = view !== "settings";
+  if (view === "settings") Settings.show(document.getElementById("view-settings"));
+  else loadInfo().catch(() => {});
+}
+window.addEventListener("hashchange", route);
+
+loadInfo().then(() => {
+  route();
   refresh();
-  setInterval(refresh, 1500);
+  setInterval(() => { if (!document.getElementById("view-tasks").hidden) refresh(); }, 1500);
 }).catch(() => { document.getElementById("info").textContent = "Bez prístupu – obnov stránku a zadaj token."; });
 </script>
+<script src="/static/settings.js"></script>
 </body>
 </html>
