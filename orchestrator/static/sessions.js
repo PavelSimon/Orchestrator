@@ -8,7 +8,7 @@ const Sessions = (() => {
   const open = new Set();         // rozbalené relácie
 
   const STATE = {
-    active: ["pracuje", "good", "Zápis do relácie za posledné minúty"],
+    active: ["pracuje", "good", "Claude Code práve pracuje (stav z registra procesov)"],
     open: ["otvorená", "", "Proces claude beží, ale relácia teraz nepracuje"],
     idle: ["neaktívna", "", "Žiadny zápis ani bežiaci proces"],
   };
@@ -73,7 +73,7 @@ const Sessions = (() => {
       <h2>Relácie Claude Code na serveri
         <span class="pill ${nActive ? "good" : ""}">${nActive} pracuje</span></h2>
       <p class="muted small">Čítané len na serveri z <code>${esc(d.root)}</code> · zobrazených ${d.sessions.length} z ${d.total} ·
-        „pracuje“ = zápis za posledných ${Math.round(d.active_seconds / 60 * 10) / 10} min. Kliknutím na riadok zobrazíš detail.</p>
+        „pracuje“ = Claude Code hlási, že práve pracuje (bez registra: zápis za posledných ${Math.round(d.active_seconds / 60 * 10) / 10} min). Kliknutím na riadok zobrazíš detail.</p>
       <div class="row gap">
         <label class="chk"><input type="radio" name="sess-filter" value="all" ${filter === "all" ? "checked" : ""}> všetky</label>
         <label class="chk"><input type="radio" name="sess-filter" value="active" ${filter === "active" ? "checked" : ""}> len bežiace</label>
