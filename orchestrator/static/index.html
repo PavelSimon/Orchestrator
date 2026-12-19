@@ -123,6 +123,23 @@ function taskTimes(t) {
   return `<div class="times">${parts.join(" · ")}${taskUsageLine(t)}</div>`;
 }
 
+// Úloha z pokračovania relácie Claude Code: počítač, priečinok a odkaz na reláciu.
+function sessionLink(src) {
+  if (!src || !src.session_id) return "";
+  return `#/relacie/${encodeURIComponent(src.node_ref || "server")}/${encodeURIComponent(src.session_id)}`;
+}
+function sessionBlock(t) {
+  const src = t.source;
+  if (!src || src.type !== "claude_session") return "";
+  const link = sessionLink(src);
+  const denied = src.permission_denials || [];
+  return `<div class="stage sess-src"><span class="agent">Relácia Claude Code${src.session_title ? ` „${esc(src.session_title)}“` : ""} ·
+      počítač <b>${esc(src.hostname || "?")}</b> · priečinok <code>${esc(src.cwd || "?")}</code>
+      ${src.permission_mode === "acceptEdits" ? " · úpravy súborov bez pýtania" : ""}
+      ${link ? ` · <a href="${link}">otvoriť reláciu</a>` : ""}</span>
+    ${denied.length ? `<div class="err small">Odmietnuté nástroje: ${denied.map(esc).join(", ")}</div>` : ""}</div>`;
+}
+
 function renderTask(t) {
   const isOpen = !Collapse.has(taskKey(t.id));
   const stages = t.stages.map(s => `
@@ -140,6 +157,7 @@ function renderTask(t) {
     <header data-id="${esc(t.id)}" role="button" tabindex="0" aria-expanded="${isOpen}"><span class="chev" aria-hidden="true"></span><div class="tmain"><b>${esc(t.title)}</b>
       <div class="agent">${esc(t.result_summary || t.prompt)}</div>${taskTimes(t)}</div>${badge(t.status)}</header>
     ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
+    ${isOpen ? sessionBlock(t) : ""}
     ${isOpen && t.planner_usage ? `<div class="stage"><span class="agent">Plánovanie (${esc(t.planner || "")})</span>${contextBar(t.planner_usage)}</div>` : ""}
     ${isOpen ? stages : ""}
   </div>`;
@@ -204,7 +222,10 @@ function route() {
   }
   if (view === "settings") Settings.show(document.getElementById("view-settings"));
   else if (view === "stats") Stats.show(document.getElementById("view-stats"));
-  else if (view === "sessions") Sessions.show(document.getElementById("view-sessions"));
+  else if (view === "sessions") {
+    const [, n, sid] = h.match(/^#\/relacie\/([^/]+)\/([^/]+)/) || [];
+    Sessions.show(document.getElementById("view-sessions"), n ? { node: decodeURIComponent(n), sid: decodeURIComponent(sid) } : null);
+  }
   else if (view === "dashboard") Dashboard.show(document.getElementById("view-dashboard"));
   else loadInfo().catch(() => {});
 }

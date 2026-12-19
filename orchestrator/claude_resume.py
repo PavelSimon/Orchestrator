@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -165,6 +166,8 @@ class Job:
     usage: dict | None = None
     permission_denials: list[str] = field(default_factory=list)
     result_session_id: str | None = None
+    model_usage: dict | None = None
+    duration_ms: int | None = None
     proc: asyncio.subprocess.Process | None = None
     task: asyncio.Task | None = None
 
@@ -192,6 +195,8 @@ class Job:
             "usage": self.usage,
             "permission_denials": self.permission_denials,
             "result_session_id": self.result_session_id,
+            "model_usage": self.model_usage,
+            "duration_ms": self.duration_ms,
         }
 
     def feed(self, ev: dict) -> None:
@@ -212,6 +217,8 @@ class Job:
             self.result = ev.get("result") if isinstance(ev.get("result"), str) else None
             self.cost_usd = ev.get("total_cost_usd")
             self.usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else None
+            self.model_usage = ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else None
+            self.duration_ms = ev.get("duration_ms") if isinstance(ev.get("duration_ms"), int) else None
             self.result_session_id = ev.get("session_id") or self.result_session_id
             for p in ev.get("permission_denials") or []:
                 if isinstance(p, dict):
@@ -254,9 +261,19 @@ def annotate_sessions(data: dict, resumer: "ResumeManager") -> dict:
 class ResumeManager:
     """Pokračovania bežiace na pozadí; posledná úloha každej relácie ostáva v pamäti."""
 
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(self, root: Path | None = None, on_change=None) -> None:
         self._root = root
         self.jobs: dict[str, Job] = {}
+        # Volá sa so stavom úlohy pri štarte, pri novom výstupe a na konci
+        # (server ho používa na zápis do Úloh). Chyba v ňom úlohu nezastaví.
+        self.on_change = on_change
+
+    def _notify(self, job: Job) -> None:
+        if self.on_change:
+            try:
+                self.on_change(job.as_dict())
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).exception("on_change zlyhal")
 
     def get(self, sid: str) -> Job | None:
         return self.jobs.get(sid)
@@ -301,6 +318,7 @@ class ResumeManager:
         for old in sorted(done, key=lambda j: j.started_at)[: max(0, len(done) - MAX_NEW_JOBS + 1)]:
             self.jobs.pop(old.key, None)
         self.jobs[job.key] = job
+        self._notify(job)
         job.task = asyncio.create_task(self._run(job))
         return job
 
@@ -320,6 +338,7 @@ class ResumeManager:
             raise ResumeError(409, f"Priečinok projektu relácie neexistuje: {cwd or '?'}")
         job = Job(session_id=sid, prompt=prompt, permission_mode=permission_mode, cwd=cwd)
         self.jobs[sid] = job
+        self._notify(job)
         job.task = asyncio.create_task(self._run(job))
         return job
 
@@ -366,7 +385,10 @@ class ResumeManager:
                     except ValueError:
                         continue
                     if isinstance(ev, dict):
+                        n = len(job.items)
                         job.feed(ev)
+                        if len(job.items) != n:
+                            self._notify(job)
                 await proc.wait()
         except TimeoutError:
             proc.kill()
@@ -387,12 +409,12 @@ class ResumeManager:
         else:
             self._finish(job, status="done")
 
-    @staticmethod
-    def _finish(job: Job, status: str = "error", error: str | None = None) -> None:
+    def _finish(self, job: Job, status: str = "error", error: str | None = None) -> None:
         job.status = "error" if error else status
         job.error = error
         job.finished_at = time.time()
         job.proc = None
+        self._notify(job)
 
     async def shutdown(self) -> None:
         for j in self.running():

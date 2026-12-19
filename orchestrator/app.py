@@ -19,9 +19,9 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from . import cli_tools, stats
-from . import claude_resume, claude_sessions, cli_tools, node_hub
+from . import claude_resume, claude_sessions, cli_tools, node_hub, session_tasks
 from . import settings as cfgmod
-from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
+from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings, local_hostname
 from .config import api_token, env_flag
 from .db import default_db_url, init_db, make_engine
 from .engine import Orchestrator
@@ -107,8 +107,19 @@ def create_app(
         candidates[:] = cands
         await asyncio.to_thread(orch.reconfigure, pl, reg, cfg.max_parallel, cfg.max_attempts)
 
-    resumer = claude_resume.ResumeManager()
-    hub = node_hub.NodeHub()
+    # Pokračovania relácií (server aj uzly) sa zapisujú ako úlohy do stránky Úlohy.
+    recorder = session_tasks.SessionTaskRecorder(sessions)
+    server_host = local_hostname()
+
+    def record_server_job(job: dict) -> None:
+        recorder.record(job, orch.node_ids.get(server_host), server_host, local=True)
+
+    def record_node_jobs(node_id: str, jobs: list[dict]) -> None:
+        for job in jobs:
+            recorder.record(job, node_id)
+
+    resumer = claude_resume.ResumeManager(on_change=record_server_job)
+    hub = node_hub.NodeHub(on_jobs=record_node_jobs)
 
     def node_for_token(raw: str) -> str | None:
         if not raw:
@@ -497,6 +508,7 @@ def create_app(
     async def node_session_resume(node_id: str, sid: str, body: ResumeIn) -> dict:
         job = await _node_call(node_id, "resume", {"sid": sid, **body.model_dump()})
         hub.live(node_id).jobs[sid] = job
+        hub.notify(node_id, [job])
         return job
 
     @app.get("/api/nodes/{node_id}/claude-sessions/{sid}/resume")
@@ -521,6 +533,7 @@ def create_app(
         """Nová relácia Claude Code na uzle v povolenom priečinku (claude -p)."""
         job = await _node_call(node_id, "run", body.model_dump())
         hub.live(node_id).jobs[job["key"]] = job
+        hub.notify(node_id, [job])
         return job
 
     @app.post("/api/nodes/{node_id}/runs/{key}/stop")

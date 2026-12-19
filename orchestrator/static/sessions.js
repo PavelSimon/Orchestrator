@@ -232,6 +232,13 @@ const Sessions = (() => {
     } catch (e) { /* skúsi sa pri ďalšom obnovení */ }
   }
 
+  function scrollToFocus() {
+    if (!focusSid || !root) return;
+    const tr = [...root.querySelectorAll("tr.sess")].find(x => x.dataset.id === focusSid);
+    if (tr) { tr.scrollIntoView({ block: "start", behavior: "smooth" }); tr.classList.add("flash"); setTimeout(() => tr.classList.remove("flash"), 1600); }
+    focusSid = null;
+  }
+
   async function refresh() {
     if (!root || root.hidden) return stop();
     try {
@@ -249,6 +256,7 @@ const Sessions = (() => {
         return Promise.all(need);
       }));
       render(d);
+      scrollToFocus();
     } catch (e) {
       if (e.message !== "unauthorized") root.innerHTML = `<p class="err">Relácie sa nepodarilo načítať: ${esc(e.message)}</p>`;
     }
@@ -303,7 +311,17 @@ const Sessions = (() => {
     p.textContent = msg;
   }
 
-  function show(el) {
+  // focus = {node, sid} z odkazu #/relacie/<server|id uzla>/<id relácie> (napr. z Úloh)
+  let focusSid = null;
+  function show(el, focus) {
+    if (focus) {
+      const n = focus.node === "server" ? "" : focus.node;
+      if (n !== node) { open.clear(); hist.clear(); jobs.clear(); runs = []; }
+      node = n;
+      n ? localStorage.setItem(NODE_KEY, n) : localStorage.removeItem(NODE_KEY);
+      filter = "all";
+      if (focus.sid) { open.add(focus.sid); hist.delete(focus.sid); focusSid = focus.sid; }
+    }
     if (root !== el) {
       root = el;
       el.addEventListener("click", async e => {

@@ -113,6 +113,21 @@ def test_resume_runs_claude_in_project_dir(env, tmp_path, monkeypatch):
         assert r.status_code == 202
         assert wait_done(c)["status"] == "done"
         assert "acceptEdits" in json.loads(env["log"].read_text())["args"]
+        # každé pokračovanie je aj úloha (stránka Úlohy, Dashboard, Štatistiky)
+        tasks = c.get("/api/tasks", headers=H).json()
+        assert [t["title"] for t in tasks] == ["Ďalej", "Pokračuj"]
+        t = tasks[1]
+        assert t["status"] == "completed" and t["finished_at"] and t["planner"] == "claude-session"
+        src = t["source"]
+        assert src["type"] == "claude_session" and src["session_id"] == SID and src["cwd"] == str(env["work"])
+        assert src["node_id"] and src["hostname"] and src["permission_denials"] == ["Write: /x/y.py"]
+        sub = t["stages"][0]["subtasks"][0]
+        assert sub["status"] == "succeeded" and sub["result"] == "Hotovo: Pokračuj"
+        run = sub["runs"][0]
+        assert run["node_id"] == src["node_id"] and "▸ Bash: ls -la" in run["output_text"]
+        assert run["usage"]["input_tokens"] == 1 and run["usage"]["output_tokens"] == 2 and run["usage"]["via"] == "claude-cli"
+        stats = c.get("/api/stats", headers=H).json()
+        assert stats["totals"]["tokens"] >= 6
 
 
 def test_minimal_env_is_passed(env, tmp_path, monkeypatch):
@@ -130,6 +145,8 @@ def test_error_from_cli(env, tmp_path, monkeypatch):
         c.post(f"/api/claude-sessions/{SID}/resume", headers=H, json={"prompt": "fail"})
         job = wait_done(c)
         assert job["status"] == "error" and "Not logged in" in job["error"]
+        t = c.get("/api/tasks", headers=H).json()[0]
+        assert t["status"] == "failed" and "Not logged in" in t["error"]
 
 
 def test_refuses_open_session_and_bad_input(env, tmp_path):
@@ -177,3 +194,23 @@ def test_clean_prompt_wrappers():
     assert cs.clean_prompt("<system-reminder>x</system-reminder>") == ""
     assert cs.clean_prompt("Tom &amp; Jerry") == "Tom &amp; Jerry"
     assert cs._prompt_text({"content": "<system-reminder>len vsuvka</system-reminder>"}) is None
+
+
+def test_recorder_is_idempotent_and_updates(tmp_path):
+    from orchestrator.db import init_db, make_engine
+    from orchestrator.models import Task
+    from orchestrator.session_tasks import SessionTaskRecorder
+
+    sessions = init_db(make_engine(f"sqlite:///{tmp_path}/r.db"))
+    rec = SessionTaskRecorder(sessions)
+    job = {"id": "j1", "kind": "resume", "session_id": SID, "prompt": "Ahoj\ndruhý riadok", "cwd": "/w/app",
+           "status": "running", "started_at": time.time(), "items": [], "permission_mode": "default"}
+    tid = rec.record(job, None, "mac.local")
+    assert tid and rec.record(job, None, "mac.local") is None  # bez zmeny sa nezapisuje
+    rec.record({**job, "status": "stopped", "finished_at": time.time()}, None, "mac.local")
+    with sessions() as s:
+        tasks = s.query(Task).all()
+        assert len(tasks) == 1
+        t = tasks[0]
+        assert t.title == "Ahoj" and t.status == "cancelled" and t.finished_at
+        assert t.result_summary == "Pokračovanie relácie Claude Code · app na mac.local"

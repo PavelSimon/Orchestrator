@@ -63,7 +63,7 @@ const Dashboard = (() => {
     const dur = t.finished_at ? fmtDuration(new Date(t.finished_at) - new Date(t.created_at)) : fmtDuration(Date.now() - new Date(t.created_at));
     return `<a class="trow" href="#/ulohy/${esc(t.id)}">
       <div class="trow-main"><b>${esc(t.title)}</b>
-        <div class="muted small">${esc(fmtTime(t.created_at))} · ${t.finished_at ? "trvanie" : "beží"} ${dur}${withProgress && p.stage ? ` · etapa: ${esc(p.stage.title)}` : ""}</div>
+        <div class="muted small">${t.source && t.source.type === "claude_session" ? `relácia Claude Code${t.source.hostname ? ` @ ${esc(t.source.hostname)}` : ""} · ` : ""}${esc(fmtTime(t.created_at))} · ${t.finished_at ? "trvanie" : "beží"} ${dur}${withProgress && p.stage ? ` · etapa: ${esc(p.stage.title)}` : ""}</div>
         ${withProgress ? `<div class="meter" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Hotové tásky">
           <span style="width:${pct}%"></span></div><div class="muted small">${p.done} z ${p.total} táskov</div>` : ""}
       </div>${badge(t.status)}</a>`;

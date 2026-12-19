@@ -102,6 +102,9 @@ class Task(_Common, Base):
     result_summary: Mapped[str | None] = mapped_column(Text, default=None)
     error: Mapped[str | None] = mapped_column(Text, default=None)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # Úlohy mimo plánovača (pokračovanie relácie Claude Code): kľúč zdroja a odkaz naň.
+    external_id: Mapped[str | None] = mapped_column(String(64), default=None, index=True)
+    source: Mapped[dict | None] = mapped_column(JSON, default=None)
 
     stages: Mapped[list[Stage]] = relationship(
         back_populates="task", order_by="Stage.seq", cascade="all, delete-orphan", lazy="selectin"
