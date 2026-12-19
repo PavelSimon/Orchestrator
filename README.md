@@ -71,6 +71,30 @@ Každý model sa zaregistruje ako agent `ollama:<model>`. `auto` vezme všetky l
 chatovacie modely. Modely `:cloud` (bežia na ollama.com, zadanie by opustilo LAN)
 sa vynechávajú, kým nenastavíš `ORCH_OLLAMA_ALLOW_CLOUD=1`.
 
+### Stránka Nastavenia
+
+Na `http://<server>:8000/#/nastavenia` sa dá za behu (bez reštartu) meniť:
+
+- **Prihlásenie predplatného** – stav `claude`, `codex` a `gemini` CLI na serveri
+  (nainštalované, verzia, prihlásené, typ predplatného). Tlačidlo *Prihlásiť* otvorí
+  okno Terminálu **na serveri** s oficiálnym príkazom (`claude auth login`, `codex login`,
+  `gemini`). Prihlásenie prebehne celé v CLI; orchestrátor kód, odkaz ani token nevidí.
+  Na macOS sa otvára `Terminal.app` cez dočasný `.command` súbor (netreba povolenie
+  Automation), na Linuxe dostupný terminál, ak má server grafické prostredie. Inak
+  stránka ukáže príkaz na spustenie cez SSH.
+- **Claude** – spôsob volania (`cli` / `api` / `off`), model, časový limit, API kľúč.
+- **Ollama** – zoznam hostov v LAN, test spojenia, výber modelov (všetky / vybrané),
+  povolenie `:cloud` modelov.
+- **Agenti** – zapnutie a vypnutie jednotlivých agentov.
+- **Ďalší provideri** – kľúče pre Groq a Gemini (adaptéry zatiaľ chýbajú).
+- **Beh úloh** – počet súbežných táskov a pokusov na tásk.
+- Len na čítanie: adresa, port, token, cesta ku konfigurácii a databáze (menia sa v `.env`).
+
+Hodnoty z webu sa ukladajú do databázy (tabuľka `settings`) a majú prednosť pred `.env`;
+pri každej je vidno, odkiaľ pochádza, a dá sa vrátiť na hodnotu z `.env`. API kľúče sú
+v tabuľke `secrets`, API ich nikdy nevracia (len „nastavený / nenastavený“) a súbor
+databázy má práva `0600`. Databázu preto drž mimo repa (`ORCH_DB_URL`), git ju ignoruje.
+
 ### Trvalý beh na macOS (launchd)
 
 ```bash
@@ -101,7 +125,13 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `GET` | `/api/agents` | dostupní agenti |
 | `GET` | `/api/nodes` | uzly v LAN (server + stroje s lokálnymi modelmi) |
 | `POST` | `/api/nodes/heartbeat` | uzol sa ohlási (hostname, os, gpu, runtimes) |
-| `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s) |
+| `GET` / `PUT` | `/api/settings` | platné nastavenia, ich zdroj a agenti / zmena (len menené kľúče) |
+| `DELETE` | `/api/settings/{kľúč}` | vráti nastavenie na hodnotu z `.env` |
+| `PUT` | `/api/secrets/{názov}` | `{"value": "..."}` uloží kľúč, prázdna hodnota ho zmaže |
+| `GET` | `/api/ollama/probe?url=` | otestuje Ollama host a vráti jeho modely |
+| `GET` | `/api/cli`, `/api/cli/{nástroj}` | stav CLI (claude, codex, gemini) |
+| `POST` | `/api/cli/{nástroj}/login` | otvorí na serveri Terminál s prihlásením do CLI |
+| `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/nastavenia` = Nastavenia |
 
 ## Štruktúra
 
@@ -112,11 +142,13 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/db.py` – SQLite (WAL) cez SQLAlchemy 2
 - `orchestrator/planner.py` – `ClaudePlanner` / `ClaudeCLIPlanner` (štruktúrovaný výstup), `StaticPlanner` (offline)
 - `orchestrator/agents.py` – `ClaudeAgent`, `ClaudeCLIAgent`, `OllamaAgent`, `MockAgent`, normalizované chyby
+- `orchestrator/settings.py` – nastavenia z webu nad `.env`, tajomstvá
+- `orchestrator/cli_tools.py` – stav a prihlásenie CLI nástrojov (Terminál na serveri)
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),
   každý pokus je samostatný Run, opakovanie až 3× s exponenciálnym odkladom
 - `orchestrator/app.py` – FastAPI server
-- `orchestrator/static/index.html` – stavová stránka
+- `orchestrator/static/index.html` – stavová stránka, `settings.js` / `settings.css` – Nastavenia
 
 ## Predpoklady a odhady (na potvrdenie)
 

@@ -93,14 +93,14 @@ class Agent(ABC):
 class ClaudeAgent(Agent):
     kind = "claude"
 
-    def __init__(self, name: str = "claude", model: str = CLAUDE_MODEL):
+    def __init__(self, name: str = "claude", model: str = CLAUDE_MODEL, api_key: str | None = None):
         from anthropic import AsyncAnthropic
 
         self.name = name
         self.model = model
         self.description = f"Claude ({model}) – všeobecné uvažovanie, kód, texty"
         self.capabilities = ["code", "long_context", "reasoning"]
-        self._client = AsyncAnthropic()
+        self._client = AsyncAnthropic(api_key=api_key) if api_key else AsyncAnthropic()
 
     async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
         import anthropic
@@ -139,16 +139,17 @@ class ClaudeCLIAgent(Agent):
 
     kind = "claude-cli"
 
-    def __init__(self, name: str = "claude", model: str = CLAUDE_MODEL):
+    def __init__(self, name: str = "claude", model: str = CLAUDE_MODEL, timeout: float | None = None):
         self.name = name
         self.model = model
+        self.timeout = timeout
         self.description = f"Claude ({model}, cez claude CLI) – všeobecné uvažovanie, kód, texty"
         self.capabilities = ["code", "long_context", "reasoning"]
 
     async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
         try:
             data = await run_claude_cli(
-                build_prompt(subtask, task_prompt, context), system=AGENT_SYSTEM, model=self.model
+                build_prompt(subtask, task_prompt, context), system=AGENT_SYSTEM, model=self.model, timeout=self.timeout
             )
         except ClaudeCLIError as e:
             raise AgentError(e.kind, str(e), e.retryable) from e
@@ -291,8 +292,13 @@ def discover_ollama_models(url: str) -> list[str]:
 
 def ollama_models_from_env(url: str) -> list[str]:
     raw = os.getenv("ORCH_OLLAMA_MODELS", "").strip()
-    models = discover_ollama_models(url) if raw.lower() == "auto" else [x.strip() for x in raw.split(",") if x.strip()]
-    if not env_flag("ORCH_OLLAMA_ALLOW_CLOUD"):
+    models: str | list[str] = "auto" if raw.lower() == "auto" else [x.strip() for x in raw.split(",") if x.strip()]
+    return resolve_ollama_models(url, models, env_flag("ORCH_OLLAMA_ALLOW_CLOUD"))
+
+
+def resolve_ollama_models(url: str, models: str | list[str], allow_cloud: bool = False) -> list[str]:
+    models = discover_ollama_models(url) if models == "auto" else list(models)
+    if not allow_cloud:
         dropped = [m for m in models if _is_cloud_model(m)]
         if dropped:
             log.warning("Vynechávam cloud modely %s (povoliť: ORCH_OLLAMA_ALLOW_CLOUD=1)", dropped)
@@ -317,6 +323,36 @@ def registry_from_env() -> AgentRegistry:
     if url:
         for m in ollama_models_from_env(url):
             reg.add(OllamaAgent(name=f"ollama:{m}", model=m, base_url=url))
+    if not reg.names():
+        reg.add(MockAgent("mock-a"))
+        reg.add(MockAgent("mock-b"))
+    return reg
+
+
+def candidates_from_settings(cfg, anthropic_api_key: str | None = None) -> list[Agent]:
+    """Všetci agenti podľa platných nastavení (settings.Settings), vrátane vypnutých.
+
+    Pozor: pri Ollama hoste s models="auto" sa synchrónne pýta /api/tags.
+    """
+    out: list[Agent] = []
+    if cfg.claude_backend == "cli":
+        out.append(ClaudeCLIAgent(model=cfg.claude_model, timeout=cfg.claude_timeout))
+    elif cfg.claude_backend == "api":
+        out.append(ClaudeAgent(model=cfg.claude_model, api_key=anthropic_api_key))
+    multi = sum(h.enabled for h in cfg.ollama_hosts) > 1
+    for host in cfg.ollama_hosts:
+        if not host.enabled:
+            continue
+        node = urlparse(host.url).hostname or "local"
+        for m in resolve_ollama_models(host.url, host.models, cfg.ollama_allow_cloud):
+            # Rovnaký model na viacerých hostoch odlíšime menom hosta.
+            out.append(OllamaAgent(name=f"ollama:{m}@{node}" if multi else f"ollama:{m}", model=m, base_url=host.url))
+    return out
+
+
+def active_registry(candidates: list[Agent], disabled: list[str]) -> AgentRegistry:
+    """Agenti bez vypnutých; ak nezostane žiadny, dvaja testovací."""
+    reg = AgentRegistry([a for a in candidates if a.name not in set(disabled)])
     if not reg.names():
         reg.add(MockAgent("mock-a"))
         reg.add(MockAgent("mock-b"))

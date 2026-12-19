@@ -34,11 +34,11 @@ class Planner(ABC):
 
 
 class ClaudePlanner(Planner):
-    def __init__(self, model: str = CLAUDE_MODEL):
+    def __init__(self, model: str = CLAUDE_MODEL, api_key: str | None = None):
         from anthropic import AsyncAnthropic
 
         self.model = model
-        self._client = AsyncAnthropic()
+        self._client = AsyncAnthropic(api_key=api_key) if api_key else AsyncAnthropic()
 
     async def plan(self, prompt: str, agents: list[AgentInfo]) -> Plan:
         resp = await self._client.beta.messages.parse(
@@ -66,8 +66,9 @@ class ClaudePlanner(Planner):
 class ClaudeCLIPlanner(Planner):
     """Plánovač cez prihlásené `claude` CLI (predplatné) so štruktúrovaným výstupom."""
 
-    def __init__(self, model: str = CLAUDE_MODEL):
+    def __init__(self, model: str = CLAUDE_MODEL, timeout: float | None = None):
         self.model = model
+        self.timeout = timeout
 
     async def plan(self, prompt: str, agents: list[AgentInfo]) -> Plan:
         data = await run_claude_cli(
@@ -75,6 +76,7 @@ class ClaudeCLIPlanner(Planner):
             system=PLANNER_SYSTEM,
             model=self.model,
             json_schema=Plan.model_json_schema(),
+            timeout=self.timeout,
         )
         out = data.get("structured_output")
         if out is None:  # záloha: JSON priamo v texte odpovede
