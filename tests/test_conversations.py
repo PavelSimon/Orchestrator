@@ -93,6 +93,9 @@ def test_self_answer_remembers_session_and_records_task(tmp_path, monkeypatch):
     # druhý ťah pokračuje v tej istej relácii orchestrátora
     assert router.states[1].session_id == "sid-1" and router.states[1].ready
     assert c["messages_out"][-1]["content"] == "Pamätám si."
+    # výpis: posledný prompt používateľa (nie odpoveď) pre tvar „server / názov / prompt“
+    item = next(x for x in client.get("/api/conversations").json() if x["id"] == cid)
+    assert item["prompt"] == "Ako sa volám?" and item["title"] == "Ahoj, volám sa Pavel"
 
     tasks = client.get("/api/tasks").json()
     assert len(tasks) == 2

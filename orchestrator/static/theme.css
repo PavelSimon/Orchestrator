@@ -176,6 +176,10 @@ button.link { color: var(--accent); }
 .conv-item.active { border-color: var(--accent); background: var(--accent-soft); }
 .conv-title { font-weight: 600; overflow-wrap: anywhere; }
 .conv-prev { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-line { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere; font-size: .92rem; line-height: 1.35; }
+.conv-host { color: var(--muted); font-family: var(--mono, ui-monospace, monospace); font-size: .85em; }
+.conv-sep { color: var(--muted); }
 .conv-chat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
   padding: .9rem 1.1rem; display: grid; gap: .7rem; min-width: 0; }
 .conv-chat.empty { min-height: 16rem; }

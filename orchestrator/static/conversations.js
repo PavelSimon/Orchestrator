@@ -108,10 +108,14 @@ const Conversations = (() => {
   }
 
   function listHtml() {
-    const items = list.map(c => `<a class="conv-item ${c.id === current ? "active" : ""}" href="#/konverzacie/${encodeURIComponent(c.id)}">
-        <div class="conv-title">${c.cc ? `<span class="conv-kind" title="Relácia Claude Code">⌘</span> ` : ""}${esc(c.title)}${c.status === "busy" ? ` <span class="badge running">pracuje</span>` : ""}</div>
-        <div class="muted small conv-prev">${esc(c.preview || "bez správ")}</div>
-        <div class="muted small">${esc(fmtTime(c.last_message_at || c.created_at))} · ${c.messages} správ</div></a>`).join("");
+    // Výpis v tvare „server / pôvodný názov / prompt“; čas a počet správ sú v tooltipe.
+    const items = list.map(c => {
+      const host = c.cc ? (c.cc.node === "server" ? "server" : nodes[c.cc.node] || "počítač") : "server";
+      const prompt = c.prompt || c.preview || "bez správ";
+      const tip = `${host} / ${c.title} / ${prompt}\n${fmtTime(c.last_message_at || c.created_at)} · ${c.messages} správ`;
+      return `<a class="conv-item ${c.id === current ? "active" : ""}" href="#/konverzacie/${encodeURIComponent(c.id)}" title="${esc(tip)}">
+        <div class="conv-line">${c.cc ? `<span class="conv-kind" title="Relácia Claude Code">⌘</span> ` : ""}<span class="conv-host">${esc(host)}</span><span class="conv-sep"> / </span><b>${esc(c.title)}</b><span class="conv-sep"> / </span><span class="muted">${esc(prompt)}</span>${c.status === "busy" ? ` <span class="badge running">pracuje</span>` : ""}</div></a>`;
+    }).join("");
     return `<aside class="conv-list">
       <button class="primary" type="button" data-act="new">+ Nová konverzácia</button>
       ${items || `<p class="muted small">${showArchived ? "Žiadne archivované." : "Zatiaľ žiadna konverzácia."}</p>`}
