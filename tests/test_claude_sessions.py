@@ -199,3 +199,12 @@ def test_registry_status_and_name(env, monkeypatch, tmp_path):
     # čerstvý zápis, ale proces hlási idle -> nepracuje
     os.utime(f, None)
     assert idx.list()["sessions"][0]["state"] == "open"
+
+
+def test_registry_is_authoritative_when_present(env, monkeypatch, tmp_path):
+    # čerstvo dokončená relácia (napr. `claude -p`) bez živého procesu nepracuje
+    write_session(env, [user("ahoj", "2026-12-19T10:00:00Z")])
+    reg = tmp_path / "reg-empty"
+    reg.mkdir()
+    monkeypatch.setenv("ORCH_CLAUDE_SESSIONS_DIR", str(reg))
+    assert cs.SessionIndex().list()["sessions"][0]["state"] == "idle"
