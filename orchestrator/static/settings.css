@@ -9,7 +9,12 @@
 .panel label.chk { display: inline-flex; align-items: center; gap: .35rem; margin: .2rem 1rem .2rem 0; }
 .panel label.chk.dim { opacity: .55; }
 .cards { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); margin: .6rem 0; }
-.card { border: 1px solid #8883; border-radius: 8px; padding: .7rem .8rem; display: grid; gap: .45rem; align-content: start; }
+.card { border: 1px solid #8883; border-radius: 8px; padding: .7rem .8rem; display: grid; gap: .45rem; align-content: start;
+  min-width: 0; overflow-wrap: anywhere; }
+.card-head { flex-wrap: nowrap; } .card-head .pill { flex: none; }
+.card-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.card-actions button { flex: 1 1 auto; }
+pre.errlog { white-space: pre-wrap; font-size: .75rem; max-height: 10rem; overflow: auto; margin: .3rem 0 0; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
 .row.gap { justify-content: flex-start; }
 .muted { color: var(--muted); } .small { font-size: .85rem; }

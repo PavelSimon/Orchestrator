@@ -1,0 +1,44 @@
+/* Štatistiky a pásy kontextu. Farby: validovaná kategorická paleta (slot 1–4). */
+:root { --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s0: #8a8a8a; --free: #8883; --surface: #fff; }
+@media (prefers-color-scheme: dark) {
+  :root { --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s0: #777; --free: #fff2; --surface: #191919; }
+}
+.s1 { --c: var(--s1); } .s2 { --c: var(--s2); } .s3 { --c: var(--s3); } .s4 { --c: var(--s4); } .s0 { --c: var(--s0); }
+
+/* pás kontextu pri tásku */
+.ctx { margin-top: .35rem; }
+.ctxbar { display: flex; gap: 2px; height: 6px; max-width: 26rem; background: var(--free); border-radius: 3px; overflow: hidden; }
+.ctxbar .seg { background: var(--c); min-width: 2px; }
+.ctxtext .key { white-space: nowrap; } .ctxtext .dot { width: .55rem; height: .55rem; margin-right: .2rem; vertical-align: 0; }
+.ctxtext { color: var(--muted); font-size: .78rem; margin-top: .15rem; font-variant-numeric: tabular-nums; }
+
+/* stránka Štatistiky */
+.stats { display: grid; gap: 1.1rem; margin-top: 1rem; }
+.filters { display: flex; gap: .4rem; }
+.filters button { background: transparent; border: 1px solid #8886; border-radius: 999px; padding: .25rem .8rem; }
+.filters button.on { border-color: currentColor; font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .8rem; }
+.tile { border: 1px solid #8884; border-radius: 10px; padding: .8rem 1rem; }
+.tile .tl { color: var(--muted); font-size: .85rem; }
+.tile .tv { font-size: 1.8rem; font-weight: 650; font-variant-numeric: tabular-nums; margin: .1rem 0; }
+.tile .ts { color: var(--muted); font-size: .78rem; }
+.stats h3 { font-size: .95rem; margin: .8rem 0 .3rem; }
+ul.plain { list-style: none; padding: 0; margin: .3rem 0; display: grid; gap: .35rem; }
+table.share { width: 100%; border-collapse: collapse; font-size: .92rem; }
+table.share th { text-align: left; color: var(--muted); font-weight: normal; font-size: .82rem; }
+table.share th, table.share td { padding: .35rem .4rem; border-bottom: 1px solid #8883; }
+table.share .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.share .bar-col { width: 22%; }
+.hbar { display: block; height: 8px; background: var(--c); border-radius: 0 4px 4px 0; }
+.dot { display: inline-block; width: .7rem; height: .7rem; border-radius: 3px; background: var(--c); margin-right: .45rem; vertical-align: -1px; }
+.legend { display: flex; gap: 1rem; font-size: .85rem; color: var(--muted); margin-bottom: .4rem; }
+.cols { display: flex; align-items: flex-end; gap: 4px; height: 10rem; border-bottom: 1px solid #8885; padding-top: .5rem; overflow-x: auto; }
+.cols .col { flex: 1 0 1.6rem; max-width: 5rem; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; cursor: default; }
+.cols .stack { flex: 1; display: flex; flex-direction: column-reverse; gap: 2px; }
+.cols .cseg { background: var(--c); min-height: 2px; }
+.cols .stack .cseg:last-child { border-radius: 4px 4px 0 0; }
+.cols .col:hover .cseg { filter: brightness(1.15); }
+.cols .cl { font-size: .7rem; color: var(--muted); text-align: center; margin-top: .2rem; }
+#viz-tip { position: fixed; z-index: 10; pointer-events: none; background: var(--surface); border: 1px solid #8886; border-radius: 6px;
+  padding: .4rem .6rem; font-size: .82rem; box-shadow: 0 4px 14px #0003; }
+.pill.warn { color: var(--run); }

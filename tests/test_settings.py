@@ -184,3 +184,33 @@ def test_task_times_are_utc_with_zone(client):
     client.post("/api/tasks", json={"prompt": "x"})
     t = client.get("/api/tasks").json()[0]
     assert t["created_at"].endswith("Z") or t["created_at"].endswith("+00:00")
+
+
+BROKEN_CODEX = """#!{py}
+import sys
+sys.stderr.write("Error: spawn /opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex/codex ENOENT\\n"
+                 "    at ChildProcess._handle.onexit (node:internal/child_process:315:19)\\n")
+sys.exit(1)
+"""
+
+
+def test_broken_cli_is_reported_briefly_and_can_be_reinstalled(client, tmp_path, monkeypatch):
+    exe = tmp_path / "codex"
+    exe.write_text(BROKEN_CODEX.format(py=sys.executable))
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("ORCH_CODEX_BIN", str(exe))
+    st = client.get("/api/cli/codex").json()
+    assert st["state"] == "broken" and st["version"] is None and st["logged_in"] is None
+    assert "ENOENT" in st["detail"] and len(st["detail"]) < 200 and "child_process" not in st["detail"]
+    assert "child_process" in st["error"]  # celé znenie len v podrobnostiach
+    assert st["install_command"] == "npm install -g @openai/codex@latest"
+
+    calls = []
+    monkeypatch.setattr(cli_tools.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli_tools.subprocess, "Popen", lambda cmd, **kw: calls.append(cmd))
+    r = client.post("/api/cli/codex/install")
+    assert r.status_code == 200 and r.json()["command"] == "npm install -g @openai/codex@latest"
+    body = open(calls[0][3]).read()
+    assert "$SHELL -lc 'npm install -g @openai/codex@latest'" in body
+    os.unlink(calls[0][3])
+    assert client.get("/api/cli/gemini").json()["state"] == "missing"

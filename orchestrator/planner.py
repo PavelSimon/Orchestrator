@@ -6,8 +6,8 @@ from abc import ABC, abstractmethod
 
 import json
 
-from .agents import CLAUDE_MODEL, AgentInfo
-from .claude_cli import run_claude_cli
+from .agents import CLAUDE_MODEL, AgentInfo, api_usage
+from .claude_cli import run_claude_cli, usage_of
 from .schemas import Plan, PlannedStage, PlannedSubtask
 
 PLANNER_SYSTEM = """Si plánovač v orchestrátore AI agentov.
@@ -60,7 +60,9 @@ class ClaudePlanner(Planner):
             raise RuntimeError("Claude odmietol naplánovať úlohu (refusal).")
         if resp.parsed_output is None:
             raise RuntimeError(f"Plánovač nevrátil platný plán (stop_reason={resp.stop_reason}).")
-        return resp.parsed_output
+        plan = resp.parsed_output
+        plan._usage = api_usage(resp)
+        return plan
 
 
 class ClaudeCLIPlanner(Planner):
@@ -85,7 +87,9 @@ class ClaudeCLIPlanner(Planner):
                 out = json.loads(text)
             except json.JSONDecodeError as e:
                 raise RuntimeError(f"Plánovač (claude CLI) nevrátil platný plán: {text[:300]}") from e
-        return Plan.model_validate(out)
+        plan = Plan.model_validate(out)
+        plan._usage = usage_of(data)
+        return plan
 
 
 class StaticPlanner(Planner):

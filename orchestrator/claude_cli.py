@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 
 # Premenné, ktoré CLI potrebuje na beh a na nájdenie prihlásenia v keychaine.
 _PASS_THROUGH = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "CLAUDE_CONFIG_DIR")
@@ -54,7 +55,7 @@ def build_cmd(model: str, system: str, json_schema: dict | None = None) -> list[
     cmd = [
         claude_bin(),
         "-p",
-        "--output-format", "json",
+        "--output-format", "stream-json", "--verbose",  # stream kvôli udalostiam o limitoch
         "--tools", "",
         "--strict-mcp-config",
         "--setting-sources", "",
@@ -69,7 +70,7 @@ def build_cmd(model: str, system: str, json_schema: dict | None = None) -> list[
 
 def _classify(message: str) -> ClaudeCLIError:
     m = message.lower()
-    if any(w in m for w in ("authenticate", "login", "logged in", "oauth", "api key")):
+    if any(w in m for w in ("authenticat", "login", "logged in", "signed in", "sign in", "oauth", "api key")):
         return ClaudeCLIError("auth", message + " – prihlás sa: `claude auth login`", retryable=False)
     if any(w in m for w in ("rate limit", "usage limit", "limit reached", "overloaded", "429", "529")):
         return ClaudeCLIError("rate_limited", message, retryable=True)
@@ -105,10 +106,7 @@ async def run_claude_cli(
             await proc.wait()
             raise ClaudeCLIError("timeout", f"claude CLI neodpovedalo do {timeout:.0f} s", True) from e
 
-    try:
-        data = json.loads(out.decode() or "{}")
-    except json.JSONDecodeError:
-        data = {}
+    data = parse_stream(out.decode(errors="replace"))
     if not data:
         msg = (err.decode().strip() or out.decode().strip() or f"exit {proc.returncode}")[:2000]
         raise _classify(msg)
@@ -117,6 +115,56 @@ async def run_claude_cli(
     return data
 
 
+# Posledný známy stav limitov predplatného podľa udalostí `rate_limit_event` z CLI
+# (kľúč = typ limitu, napr. five_hour / seven_day). Len v pamäti procesu.
+RATE_LIMITS: dict[str, dict] = {}
+_RATE_FIELDS = ("status", "resetsAt", "rateLimitType", "utilization", "overageStatus", "isUsingOverage", "surpassedThreshold")
+
+
+def _record_rate_limit(info: dict) -> None:
+    clean = {k: info[k] for k in _RATE_FIELDS if k in info}
+    clean["seen_at"] = time.time()
+    RATE_LIMITS[str(info.get("rateLimitType") or "unknown")] = clean
+
+
+def parse_stream(text: str) -> dict:
+    """Z výstupu `--output-format stream-json` vyberie záverečný výsledok.
+
+    Zaznamená aj informácie o limitoch predplatného. Zvládne aj starší výstup
+    `--output-format json` (jeden JSON objekt).
+    """
+    result: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        if t == "rate_limit_event" and isinstance(ev.get("rate_limit_info"), dict):
+            _record_rate_limit(ev["rate_limit_info"])
+        elif t == "result" or (t is None and ("result" in ev or "is_error" in ev)):
+            result = ev
+    return result
+
+
 def usage_of(data: dict) -> dict:
+    """Normalizovaná spotreba jedného volania CLI (viď usage.py)."""
     u = data.get("usage") or {}
-    return {"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0), "via": "claude-cli"}
+    mu = data.get("modelUsage") or {}
+    ctx = max((m.get("contextWindow") or 0 for m in mu.values() if isinstance(m, dict)), default=0) or None
+    return {
+        "input_tokens": u.get("input_tokens", 0),
+        "output_tokens": u.get("output_tokens", 0),
+        "cache_read_tokens": u.get("cache_read_input_tokens", 0),
+        "cache_write_tokens": u.get("cache_creation_input_tokens", 0),
+        "cost_usd": data.get("total_cost_usd"),
+        "duration_ms": data.get("duration_ms"),
+        "context_window": ctx,
+        "models": list(mu) or None,
+        "via": "claude-cli",
+    }

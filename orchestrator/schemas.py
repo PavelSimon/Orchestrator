@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr
 
 
 def _as_utc(v: datetime) -> datetime:
@@ -38,6 +38,8 @@ class Plan(BaseModel):
     title: str = Field(description="Krátky názov úlohy (do 60 znakov)")
     summary: str = Field(description="Jednovetové zhrnutie plánu")
     stages: list[PlannedStage]
+    # Spotreba volania plánovača (nie je súčasťou JSON schémy pre model).
+    _usage: dict | None = PrivateAttr(default=None)
 
 
 # --- API -----------------------------------------------------------------
@@ -120,5 +122,6 @@ class TaskOut(_Out):
     error: str | None
     created_at: UtcDateTime
     finished_at: UtcDateTime | None
+    planner_usage: dict | None = None
     stages: list[StageOut]
 

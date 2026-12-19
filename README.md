@@ -95,6 +95,17 @@ pri každej je vidno, odkiaľ pochádza, a dá sa vrátiť na hodnotu z `.env`. 
 v tabuľke `secrets`, API ich nikdy nevracia (len „nastavený / nenastavený“) a súbor
 databázy má práva `0600`. Databázu preto drž mimo repa (`ORCH_DB_URL`), git ju ignoruje.
 
+### Štatistiky
+
+`#/statistiky` ukazuje spotrebu za deň, 7 dní, 30 dní alebo celé obdobie. Sú tam súčty tokenov
+(vstup, výstup, cache), „API ekvivalent“ ceny, rozdelenie podľa providera a modelu, graf po dňoch
+a najnáročnejšie úlohy. Pri každom tásku a pri plánovaní je pás kontextu ako v Claude appke
+(koľko % kontextového okna volanie zabralo).
+
+Stav limitov predplatného (5-hodinový a týždenný) berie orchestrátor z udalostí `rate_limit_event`,
+ktoré claude CLI posiela pri `--output-format stream-json`. Drží ho len v pamäti, takže po reštarte
+servera sa zobrazí až po prvom volaní Claude.
+
 ### Trvalý beh na macOS (launchd)
 
 ```bash
@@ -129,6 +140,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 | `DELETE` | `/api/settings/{kľúč}` | vráti nastavenie na hodnotu z `.env` |
 | `PUT` | `/api/secrets/{názov}` | `{"value": "..."}` uloží kľúč, prázdna hodnota ho zmaže |
 | `GET` | `/api/ollama/probe?url=` | otestuje Ollama host a vráti jeho modely |
+| `GET` | `/api/stats?days=30&tz_offset=60` | spotreba podľa providera, modelu, dňa a úlohy, limity |
 | `GET` | `/api/cli`, `/api/cli/{nástroj}` | stav CLI (claude, codex, gemini) |
 | `POST` | `/api/cli/{nástroj}/login` | otvorí na serveri Terminál s prihlásením do CLI |
 | `GET` | `/` | stavová stránka (obnovuje sa každých 1,5 s), `#/nastavenia` = Nastavenia |
@@ -144,6 +156,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 - `orchestrator/agents.py` – `ClaudeAgent`, `ClaudeCLIAgent`, `OllamaAgent`, `MockAgent`, normalizované chyby
 - `orchestrator/settings.py` – nastavenia z webu nad `.env`, tajomstvá
 - `orchestrator/cli_tools.py` – stav a prihlásenie CLI nástrojov (Terminál na serveri)
+- `orchestrator/stats.py` – agregácia spotreby pre `/api/stats`
 - `orchestrator/nodes.py` – register uzlov
 - `orchestrator/engine.py` – beh: etapy za sebou, tásky v etape paralelne (max 4 naraz),
   každý pokus je samostatný Run, opakovanie až 3× s exponenciálnym odkladom

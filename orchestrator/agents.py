@@ -44,6 +44,19 @@ def build_prompt(subtask: Subtask, task_prompt: str, context: str) -> str:
     return "\n\n".join(parts)
 
 
+def api_usage(msg) -> dict:
+    """Spotreba z odpovede Claude API (Message)."""
+    u = msg.usage
+    return {
+        "input_tokens": u.input_tokens,
+        "output_tokens": u.output_tokens,
+        "cache_read_tokens": getattr(u, "cache_read_input_tokens", 0) or 0,
+        "cache_write_tokens": getattr(u, "cache_creation_input_tokens", 0) or 0,
+        "models": [msg.model],
+        "via": "claude-api",
+    }
+
+
 def local_hostname() -> str:
     return os.getenv("ORCH_HOSTNAME") or socket.gethostname()
 
@@ -130,8 +143,7 @@ class ClaudeAgent(Agent):
         if msg.stop_reason == "refusal":
             raise AgentError("refusal", "Claude odmietol task (refusal).", retryable=False)
         text = "".join(b.text for b in msg.content if b.type == "text").strip()
-        usage = {"input_tokens": msg.usage.input_tokens, "output_tokens": msg.usage.output_tokens}
-        return AgentOutput(text, usage)
+        return AgentOutput(text, api_usage(msg))
 
 
 class ClaudeCLIAgent(Agent):
@@ -196,6 +208,8 @@ class OllamaAgent(Agent):
                 "input_tokens": data.get("prompt_eval_count", 0),
                 "output_tokens": data.get("eval_count", 0),
                 "cost_usd": 0.0,
+                "duration_ms": round(data["total_duration"] / 1e6) if data.get("total_duration") else None,
+                "via": "ollama",
             }
             return AgentOutput(data["message"]["content"].strip(), usage)
 
@@ -210,7 +224,8 @@ class MockAgent(Agent):
 
     async def run(self, subtask: Subtask, task_prompt: str, context: str) -> AgentOutput:
         await asyncio.sleep(self.delay)
-        return AgentOutput(f"[{self.name}] hotovo: {subtask.title}")
+        text = f"[{self.name}] hotovo: {subtask.title}"
+        return AgentOutput(text, {"input_tokens": len(subtask.instructions or ""), "output_tokens": len(text), "duration_ms": round(self.delay * 1000), "via": "mock"})
 
 
 class AgentRegistry:

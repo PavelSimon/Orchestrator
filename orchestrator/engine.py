@@ -147,6 +147,7 @@ class Orchestrator:
         names = set(self.agents.names())
         task.title = plan.title[:255] or task.title
         task.result_summary = plan.summary
+        task.planner_usage = plan._usage
         for i, ps in enumerate(plan.stages, 1):
             stage = Stage(seq=i, title=ps.title, goal=ps.goal)
             for j, pt in enumerate(ps.subtasks, 1):

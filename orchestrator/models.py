@@ -96,6 +96,7 @@ class Task(_Common, Base):
     status: Mapped[TaskStatus] = mapped_column(String(32), default=TaskStatus.DRAFT)
     priority: Mapped[int] = mapped_column(Integer, default=5)
     planner: Mapped[str | None] = mapped_column(String(64), default=None)
+    planner_usage: Mapped[dict | None] = mapped_column(JSON, default=None)  # spotreba plánovača
     result_summary: Mapped[str | None] = mapped_column(Text, default=None)
     error: Mapped[str | None] = mapped_column(Text, default=None)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
