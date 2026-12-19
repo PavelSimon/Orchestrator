@@ -31,11 +31,13 @@
   .view[hidden] { display: none; }
 </style>
 <link rel="stylesheet" href="/static/settings.css">
+<link rel="stylesheet" href="/static/stats.css">
 </head>
 <body>
 <nav class="top">
   <h1>Orchestrátor</h1>
   <a href="#/" data-view="tasks">Úlohy</a>
+  <a href="#/statistiky" data-view="stats">Štatistiky</a>
   <a href="#/relacie" data-view="sessions">Relácie</a>
   <a href="#/nastavenia" data-view="settings">Nastavenia</a>
 </nav>
@@ -50,9 +52,11 @@
 <div id="tasks"></div>
 </section>
 
+<section class="view" id="view-stats" hidden></section>
 <section class="view" id="view-sessions" hidden></section>
 
 <section class="view" id="view-settings" hidden></section>
+<div id="viz-tip" hidden></div>
 
 <script>
 // Prístupový token (ORCH_API_TOKEN) sa drží len v tomto prehliadači (localStorage).
@@ -122,7 +126,7 @@ function taskTimes(t) {
   } else {
     parts.push(`beží ${fmtDuration(Date.now() - start)}`);
   }
-  return `<div class="times">${parts.join(" · ")}</div>`;
+  return `<div class="times">${parts.join(" · ")}${taskUsageLine(t)}</div>`;
 }
 
 function renderTask(t) {
@@ -134,6 +138,7 @@ function renderTask(t) {
           <div><b>${esc(st.title)}</b> ${badge(st.status)} <span class="agent">→ ${esc(st.assigned_agent)}${lastNode(st)}${st.attempt_count > 1 ? ` · pokus ${st.attempt_count}/${st.max_attempts}` : ""}</span></div>
           <div class="agent">${esc(st.instructions)}</div>
           ${st.result ? `<pre>${esc(st.result)}</pre>` : ""}
+          ${contextBar(st.runs[st.runs.length - 1]?.usage)}
           ${runsBlock(st)}
         </div>`).join("")}
     </div>`).join("");
@@ -141,6 +146,7 @@ function renderTask(t) {
     <header data-id="${t.id}"><div><b>${esc(t.title)}</b>
       <div class="agent">${esc(t.result_summary || t.prompt)}</div>${taskTimes(t)}</div>${badge(t.status)}</header>
     ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
+    ${isOpen && t.planner_usage ? `<div class="stage"><span class="agent">Plánovanie (${esc(t.planner || "")})</span>${contextBar(t.planner_usage)}</div>` : ""}
     ${isOpen ? stages : ""}
   </div>`;
 }
@@ -179,6 +185,11 @@ async function loadInfo() {
 
 // Jednoduché smerovanie podľa #: #/ = úlohy, #/relacie = relácie Claude Code, #/nastavenia = nastavenia.
 function route() {
+  const view = location.hash.startsWith("#/nastavenia") ? "settings" : location.hash.startsWith("#/statistiky") ? "stats" : "tasks";
+  document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
+  for (const v of ["tasks", "stats", "settings"]) document.getElementById(`view-${v}`).hidden = view !== v;
+  if (view === "settings") Settings.show(document.getElementById("view-settings"));
+  else if (view === "stats") Stats.show(document.getElementById("view-stats"));
   const h = location.hash;
   const view = h.startsWith("#/nastavenia") ? "settings" : h.startsWith("#/relacie") ? "sessions" : "tasks";
   document.querySelectorAll("nav.top a").forEach(a => a.classList.toggle("active", a.dataset.view === view));
@@ -197,6 +208,7 @@ loadInfo().then(() => {
 }).catch(() => { document.getElementById("info").textContent = "Bez prístupu – obnov stránku a zadaj token."; });
 </script>
 <script src="/static/settings.js"></script>
+<script src="/static/stats.js"></script>
 <script src="/static/sessions.js"></script>
 </body>
 </html>

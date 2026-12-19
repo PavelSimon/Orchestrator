@@ -40,11 +40,12 @@ const Settings = (() => {
   // --- sekcie ------------------------------------------------------------
 
   function cliCard(t) {
-    let state;
-    if (!t.installed) state = `<span class="pill bad">nenainštalované</span>`;
-    else if (t.logged_in === true) state = `<span class="pill good">prihlásené</span>`;
-    else if (t.logged_in === false) state = `<span class="pill bad">neprihlásené</span>`;
-    else state = `<span class="pill">stav neznámy</span>`;
+    // Jeden odznak podľa stavu: chýba / poškodené / prihlásené / neprihlásené / nainštalované.
+    const STATE = {
+      missing: ["nenainštalované", "bad"], broken: ["nedá sa spustiť", "bad"],
+      logged_in: ["prihlásené", "good"], logged_out: ["neprihlásené", "bad"], unknown: ["nainštalované", ""],
+    };
+    const [stLabel, stCls] = STATE[t.state] || STATE.unknown;
     const a = t.auth || {};
     const facts = [
       t.version && `verzia ${esc(t.version)}`,
@@ -52,16 +53,22 @@ const Settings = (() => {
       a.subscriptionType && `predplatné: ${esc(a.subscriptionType)}`,
       a.loginExpiresAt && `platí do ${esc(new Date(a.loginExpiresAt).toLocaleString("sk"))}`,
     ].filter(Boolean).join(" · ");
+    const needsInstall = t.state === "missing" || t.state === "broken";
+    const actions = needsInstall
+      ? `<button data-action="install" data-tool="${esc(t.name)}" ${t.install_command ? "" : "disabled"}>
+           ${t.state === "broken" ? "Preinštalovať" : "Nainštalovať"} – otvoriť Terminál na serveri</button>`
+      : `<button data-action="login" data-tool="${esc(t.name)}">${t.logged_in ? "Prihlásiť znova" : "Prihlásiť"} – otvoriť Terminál na serveri</button>`;
+    const hint = needsInstall
+      ? (t.install_command ? `Spustí <code>${esc(t.install_command)}</code>.` : "")
+      : `Spustí <code>${esc(t.login_command)}</code>. ${esc(t.login_hint)}`;
     return `<div class="card">
-      <div class="row"><b>${esc(t.label)}</b> ${state}</div>
+      <div class="row card-head"><b>${esc(t.label)}</b> <span class="pill ${stCls}">${stLabel}</span></div>
       ${facts ? `<div class="muted">${facts}</div>` : ""}
-      ${t.detail ? `<div class="muted">${esc(t.detail)}</div>` : ""}
-      <div class="row gap">
-        <button data-action="login" data-tool="${esc(t.name)}" ${t.installed ? "" : "disabled"}>
-          ${t.logged_in ? "Prihlásiť znova" : "Prihlásiť"} – otvoriť Terminál na serveri</button>
-        <button class="ghost" data-action="cli-refresh" data-tool="${esc(t.name)}">Skontrolovať</button>
-      </div>
-      <div class="muted small">Spustí <code>${esc(t.login_command)}</code>. ${esc(t.login_hint)}</div>
+      ${t.detail ? `<div class="${t.state === "broken" ? "note err" : "muted"}">${esc(t.detail)}</div>` : ""}
+      ${t.error ? `<details class="small"><summary class="muted">Podrobnosti chyby</summary><pre class="errlog">${esc(t.error)}</pre></details>` : ""}
+      <div class="card-actions">${actions}
+        <button class="ghost" data-action="cli-refresh" data-tool="${esc(t.name)}">Skontrolovať</button></div>
+      ${hint ? `<div class="muted small">${hint}</div>` : ""}
       ${noteHtml("cli-" + t.name)}
     </div>`;
   }
@@ -264,12 +271,12 @@ const Settings = (() => {
       catch (err) { note(section, err.message, "err"); }
       return;
     }
-    if (act === "login") {
+    if (act === "login" || act === "install") {
       const t = b.dataset.tool;
       b.disabled = true;
       try {
-        const r = await json(await api(`/api/cli/${t}/login`, { method: "POST" }));
-        note("cli-" + t, `Na serveri sa otvoril ${r.method} s príkazom ${r.command}. Po prihlásení klikni Skontrolovať.`);
+        const r = await json(await api(`/api/cli/${t}/${act}`, { method: "POST" }));
+        note("cli-" + t, `Na serveri sa otvoril ${r.method} s príkazom ${r.command}. ${act === "install" ? "Po dokončení" : "Po prihlásení"} klikni Skontrolovať.`);
       } catch (err) {
         const cmd = err.detail?.command;
         note("cli-" + t, `${err.message}${cmd ? ` Spusti na serveri ručne (napr. cez SSH): ${cmd}` : ""}`, "err");

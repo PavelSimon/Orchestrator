@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
+from . import cli_tools, stats
 from . import claude_sessions, cli_tools
 from . import settings as cfgmod
 from .agents import Agent, AgentRegistry, _is_cloud_model, _is_embedding_model, active_registry, candidates_from_settings
@@ -138,6 +139,16 @@ def create_app(
     async def list_agents() -> list[dict]:
         return [asdict(a) for a in orch.agents.infos()]
 
+    # --- Štatistiky ------------------------------------------------------
+
+    @app.get("/api/stats")
+    async def get_stats(days: int = 30, tz_offset: int = 0) -> dict:
+        """days=0 = celé obdobie; tz_offset = posun miestneho času voči UTC v minútach."""
+        if not 0 <= days <= 3650 or not -900 <= tz_offset <= 900:
+            raise HTTPException(422, "Neplatný rozsah")
+        with sessions() as s:
+            return await asyncio.to_thread(stats.compute, s, days or None, tz_offset)
+
     # --- Nastavenia ------------------------------------------------------
 
     def settings_view() -> dict:
@@ -253,11 +264,21 @@ def create_app(
         """Otvorí na serveri Terminál s oficiálnym prihlásením (napr. `claude auth login`)."""
         if name not in cli_tools.TOOLS:
             raise HTTPException(404, "Neznámy nástroj")
+        return _launch(name, "login")
+
+    @app.post("/api/cli/{name}/install")
+    async def cli_install(name: str) -> dict:
+        """Otvorí na serveri Terminál s oficiálnou (pre)inštaláciou CLI."""
+        if name not in cli_tools.TOOLS:
+            raise HTTPException(404, "Neznámy nástroj")
+        return _launch(name, "install")
+
+    def _launch(name: str, action: str) -> dict:
         try:
-            return cli_tools.launch_login(name)
+            return cli_tools.launch_login(name, action)
         except cli_tools.LoginLaunchError as e:
             tool = cli_tools.TOOLS[name]
-            cmd = " ".join([name, *tool.login_args])
+            cmd = tool.install_hint if action == "install" else " ".join([name, *tool.login_args])
             raise HTTPException(409, {"message": str(e), "command": cmd}) from e
 
     # --- Relácie Claude Code na serveri (len na čítanie) -------------------
