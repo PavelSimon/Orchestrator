@@ -26,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
+import shutil
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -250,6 +252,28 @@ def conversations_dir() -> Path:
     return Path(os.getenv("ORCH_CONVERSATIONS_DIR") or "~/.local/share/orchestrator/conversations").expanduser()
 
 
+def _claude_project_dir(workdir: Path) -> Path:
+    """Priečinok, kam Claude Code ukladá relácie spustené v `workdir`
+    (overené na 2.1.3xx: každý znak okrem písmen a číslic sa nahradí '-')."""
+    from .claude_sessions import projects_dir as claude_projects_dir
+
+    return claude_projects_dir() / re.sub(r"[^A-Za-z0-9]", "-", str(workdir))
+
+
+def _remove_conversation_files(workdir: str | None) -> None:
+    """Po zmazaní konverzácie odstráni jej pracovný priečinok a reláciu Claude Code.
+    Maže len priečinok konverzácie pod conversations_dir(), nič mimo neho."""
+    if not workdir:
+        return
+    wd = Path(workdir).resolve()
+    base = conversations_dir().resolve()
+    if wd.parent != base:
+        return
+    for d in (wd, _claude_project_dir(wd), _claude_project_dir(Path(workdir))):
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class ConversationError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -349,8 +373,10 @@ class ConversationManager:
             c = s.get(Conversation, cid)
             if c is None:
                 raise ConversationError(404, "Konverzácia neexistuje")
+            workdir = c.workdir
             s.delete(c)
             s.commit()
+        _remove_conversation_files(workdir)
 
     # --- ťah ---------------------------------------------------------------
 
