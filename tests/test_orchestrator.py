@@ -183,3 +183,32 @@ def test_http_api_persists_across_restart(tmp_path):
     with TestClient(create_app(planner=StaticPlanner(), agents=agents, db_url=url)) as c:
         assert c.get(f"/api/tasks/{tid}").json()["status"] == "completed"
         assert "win11-pc" in {n["hostname"] for n in c.get("/api/nodes").json()}
+
+
+def test_localhost_ollama_belongs_to_server_and_stale_node_is_merged(sessions):
+    from orchestrator.agents import local_hostname
+    from orchestrator.nodes import register_known_nodes
+
+    with sessions() as s:  # stav zo staršej verzie: samostatný uzol "localhost" s pokusom
+        stale = Node(hostname="localhost", os="unknown", role="worker")
+        s.add(stale)
+        s.flush()
+        task = Task(title="t", prompt="p")
+        s.add(task)
+        s.flush()
+        stage = Stage(task_id=task.id, seq=1, title="e")
+        s.add(stage)
+        s.flush()
+        sub = Subtask(stage_id=stage.id, seq=1, title="x", instructions="i", assigned_agent="a")
+        s.add(sub)
+        s.flush()
+        s.add(Run(subtask_id=sub.id, attempt=1, agent="a", node_id=stale.id))
+        s.commit()
+    agent = OllamaAgent("ollama:m", "m", "http://localhost:11434")
+    assert agent.node == local_hostname()
+    with sessions() as s:
+        ids = register_known_nodes(s, AgentRegistry([agent]))
+        hosts = [n.hostname for n in s.scalars(select(Node))]
+        assert hosts == [local_hostname()]
+        assert s.scalar(select(Run)).node_id == ids[local_hostname()]
+        assert s.scalar(select(Node)).runtimes["ollama"]["models"] == ["m"]

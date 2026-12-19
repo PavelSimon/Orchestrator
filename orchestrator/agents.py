@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .claude_cli import ClaudeCLIError, run_claude_cli, usage_of
-from .config import env_flag
+from .config import env_flag, is_loopback
 from .models import Subtask
 
 log = logging.getLogger(__name__)
@@ -177,7 +177,9 @@ class OllamaAgent(Agent):
         self.name = name
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.node = urlparse(self.base_url).hostname or local_hostname()
+        host = urlparse(self.base_url).hostname
+        # Ollama na localhost beží na samotnom serveri – nie je to ďalší počítač v LAN.
+        self.node = local_hostname() if not host or is_loopback(host) else host
         self.description = f"Lokálny model {model} na {self.node} – lacné, súkromné úlohy (dáta neopustia LAN)"
         self.capabilities = ["local_only", "fast"]
 

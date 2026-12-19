@@ -47,4 +47,5 @@ def api_token() -> str | None:
 
 
 def is_loopback(host: str) -> bool:
+    host = host.strip("[]").lower()
     return host in LOOPBACK or host.startswith("127.")
