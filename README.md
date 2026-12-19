@@ -201,3 +201,7 @@ sa spustí po prihlásení používateľa (zapni automatické prihlásenie, ak m
 ```bash
 pytest
 ```
+
+## Licencia
+
+MIT, pozri [LICENSE](LICENSE).
